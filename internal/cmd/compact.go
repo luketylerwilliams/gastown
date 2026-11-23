@@ -305,8 +305,12 @@ func cleanOrphanedWispDeps(bd *beads.Beads, result *compactResult) {
 // listWisps queries all ephemeral issues from the database.
 // Returns extended issue structs with comment_count and wisp_type.
 func listWisps(bd *beads.Beads) ([]*compactIssue, error) {
-	// Use bd list --json --all to get wisps in all statuses, unlimited
-	out, err := bd.Run("list", "--json", "--all", "-n", "0")
+	// Use bd list --json --all to get wisps in all statuses, unlimited.
+	// --include-ephemeral is required: on bd >= 1.3.4 the wisp plane is
+	// hidden from bd list unless explicitly requested, so without it the
+	// Ephemeral filter below always matches 0 rows and TTL compaction is
+	// a no-op (hq-yunu).
+	out, err := bd.Run("list", "--json", "--all", "--include-ephemeral", "-n", "0")
 	if err != nil {
 		return nil, err
 	}

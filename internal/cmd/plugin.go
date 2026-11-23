@@ -146,9 +146,11 @@ var pluginRecordRunCmd = &cobra.Command{
 	Short: "Record a plugin run receipt",
 	Long: `Record a plugin run receipt through the canonical plugin recorder.
 
-The recorder creates an ephemeral type:plugin-run bead, closes it immediately,
-and leaves the receipt available to plugin history/cooldown queries that use
-closed beads. This keeps plugin scripts from leaking open run-log beads.`,
+The recorder creates an ephemeral type:plugin-run bead (wisp plane) and
+closes it immediately. Plugin history and cooldown queries explicitly
+include the ephemeral plane (--include-ephemeral), so closed receipts
+remain visible until the wisp TTL reaper purges them. This keeps plugin
+scripts from leaking open run-log beads.`,
 	RunE: runPluginRecordRun,
 }
 

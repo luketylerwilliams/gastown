@@ -139,6 +139,10 @@ func (r *Recorder) queryRuns(pluginName string, limit int, since string) ([]*Plu
 		"list",
 		"--json",
 		"--all", // Include closed beads too
+		// Receipts are ephemeral (wisp plane) and hidden from bd list
+		// without this flag — without it the cooldown gate and
+		// `gt plugin history` are blind to every recorded run (hq-yunu).
+		"--include-ephemeral",
 		"-l", "type:plugin-run",
 		"-l", fmt.Sprintf("plugin:%s", pluginName),
 	}

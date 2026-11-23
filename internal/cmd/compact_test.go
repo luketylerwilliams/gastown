@@ -269,6 +269,21 @@ func TestLoadTTLConfigWithRoleSkipsInvalidPaths(t *testing.T) {
 	}
 }
 
+func TestListWispsIncludesEphemeralPlane(t *testing.T) {
+	data, err := os.ReadFile("compact.go")
+	if err != nil {
+		t.Fatalf("read compact.go: %v", err)
+	}
+	body := compactSourceBetween(t, string(data), "func listWisps(", "// extractJSONArray")
+	// On bd >= 1.3.4 the wisp plane is hidden from `bd list` unless
+	// --include-ephemeral is passed. Without it listWisps always returns
+	// 0 rows and TTL compaction is a no-op (hq-yunu: deacon observed
+	// "Compacting 0 wisps" while 235 wisps sat in the hq store).
+	if !strings.Contains(body, `"--include-ephemeral"`) {
+		t.Fatalf("listWisps must pass --include-ephemeral to bd list, got:\n%s", body)
+	}
+}
+
 func TestCleanOrphanedWispDepsUsesTypedTargets(t *testing.T) {
 	data, err := os.ReadFile("compact.go")
 	if err != nil {
