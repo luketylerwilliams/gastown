@@ -4,11 +4,13 @@ package util
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/steveyegge/gastown/internal/tmux"
@@ -194,7 +196,10 @@ func TestGetTmuxSessionPIDs_CrossSocket(t *testing.T) {
 	tmux.SetDefaultSocket(socketA)
 	t.Cleanup(func() { tmux.SetDefaultSocket(oldSocket) })
 
-	pids := getTmuxSessionPIDs()
+	pids, ok := getTmuxSessionPIDs()
+	if !ok {
+		t.Fatalf("expected ok=true for live test sockets, got false (pids=%v)", pids)
+	}
 
 	if !pids[pidA] {
 		t.Errorf("PID %d from socket A not in protected set (set size=%d)", pidA, len(pids))
@@ -219,7 +224,10 @@ func TestGetTmuxSessionPIDs_SingleSocket(t *testing.T) {
 	tmux.SetDefaultSocket(socket)
 	t.Cleanup(func() { tmux.SetDefaultSocket(oldSocket) })
 
-	pids := getTmuxSessionPIDs()
+	pids, ok := getTmuxSessionPIDs()
+	if !ok {
+		t.Fatalf("expected ok=true for live test socket, got false (pids=%v)", pids)
+	}
 
 	if !pids[pid1] {
 		t.Errorf("PID %d from session-1 not in protected set", pid1)
@@ -365,5 +373,117 @@ func TestOrphanedProcess_TownRoot_Populated(t *testing.T) {
 				t.Errorf("PID %d: TownRoot %q does not exist on disk", o.PID, o.TownRoot)
 			}
 		}
+	}
+}
+
+// --- Fail-closed protection-set tests (hq-8cl, 2026-11-22) -----------------
+//
+// During the gt-h9z split-brain window the town tmux socket had a live
+// listener but no server. The old collectPanePIDs swallowed the enumeration
+// error, the protection set silently came back empty, and the cleanup cycle
+// SIGTERMed three live agents. These tests pin the fail-closed contract: an
+// un-enumerable TOWN socket (or a zero-pane one) must make
+// scanTmuxProtection report the set as unreliable.
+
+func makeUnixSocketFile(t *testing.T, path string) {
+	t.Helper()
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatalf("listen %s: %v", path, err)
+	}
+	if t.Failed() {
+		return
+	}
+	// Leaving the listener open = "live listener, no tmux server" (gt-h9z).
+	// Closing it = stale socket file, no listener.
+	t.Cleanup(func() { l.Close() })
+}
+
+func TestScanTmuxProtection_StaleTownSocket_FailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	town := filepath.Join(dir, "gt-test-town")
+
+	// Raw syscall bind + close: the socket FILE remains on disk with no
+	// listener (a dead server's leftover). net.Listen would UNLINK the file
+	// on Close, so it cannot model this.
+	fd, err := syscall.Socket(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatalf("socket: %v", err)
+	}
+	if err := syscall.Bind(fd, &syscall.SockaddrUnix{Name: town}); err != nil {
+		syscall.Close(fd)
+		t.Fatalf("bind %s: %v", town, err)
+	}
+	syscall.Close(fd)
+
+	if _, serr := os.Stat(town); serr != nil {
+		t.Fatalf("stale socket file missing: %v", serr)
+	}
+
+	pids, ok := scanTmuxProtection(dir, "gt-test-town")
+	if ok {
+		t.Fatalf("expected ok=false for stale town socket, got true (pids=%v)", pids)
+	}
+}
+
+func TestScanTmuxProtection_GtH9zLiveListener_FailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	town := filepath.Join(dir, "gt-test-town")
+
+	makeUnixSocketFile(t, town) // listener open, no tmux protocol
+
+	pids, ok := scanTmuxProtection(dir, "gt-test-town")
+	if ok {
+		t.Fatalf("expected ok=false for gt-h9z state (live listener, no server), got true (pids=%v)", pids)
+	}
+}
+
+func TestScanTmuxProtection_ForeignStaleSocket_Ignored(t *testing.T) {
+	dir := t.TempDir()
+	foreign := filepath.Join(dir, "personal-stale")
+
+	l, err := net.Listen("unix", foreign)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	l.Close() // dead personal tmux server leaves this behind
+
+	// Town socket absent from this dir (may live elsewhere via -L).
+	pids, ok := scanTmuxProtection(dir, "gt-elsewhere")
+	if !ok {
+		t.Fatalf("expected ok=true (foreign stale socket is benign), got false (pids=%v)", pids)
+	}
+}
+
+func TestScanTmuxProtection_EmptyDir_Ok(t *testing.T) {
+	dir := t.TempDir()
+	pids, ok := scanTmuxProtection(dir, "gt-none")
+	if !ok {
+		t.Fatalf("expected ok=true for empty socket dir, got false")
+	}
+	if len(pids) != 0 {
+		t.Fatalf("expected empty protection set, got %v", pids)
+	}
+}
+
+func TestScanTmuxProtection_LiveTownSocket_Ok(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not available")
+	}
+	dir := t.TempDir()
+	town := filepath.Join(dir, "gt-test-town")
+
+	// Start a throwaway tmux server on the test socket (never the real town).
+	if out, err := exec.Command("tmux", "-S", town, "new-session", "-d").CombinedOutput(); err != nil {
+		t.Skipf("cannot start throwaway tmux server: %v (%s)", err, out)
+	}
+	defer exec.Command("tmux", "-S", town, "kill-server") // best effort
+
+	pids, ok := scanTmuxProtection(dir, "gt-test-town")
+	if !ok {
+		t.Fatalf("expected ok=true for live town socket with a session, got false (pids=%v)", pids)
+	}
+	if len(pids) == 0 {
+		t.Fatalf("expected non-empty protection set for a live pane, got empty")
 	}
 }

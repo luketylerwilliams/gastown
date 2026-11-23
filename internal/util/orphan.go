@@ -4,6 +4,7 @@ package util
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -21,6 +22,12 @@ import (
 // we consider it orphaned. This prevents race conditions with newly spawned
 // processes and avoids killing legitimate short-lived subagents.
 const minOrphanAge = 60
+
+// tmuxEnumerateTimeout bounds a single tmux list-panes probe. A healthy
+// socket enumerates well under this; a wedged listener (the gt-h9z shape:
+// live socket, no responsive server) must surface as an enumeration error
+// instead of hanging the cleanup cycle.
+const tmuxEnumerateTimeout = 5 * time.Second
 
 // buildChildMap builds a parent→children map from a single ps call.
 // This replaces per-PID pgrep calls, reducing O(N) process spawns to O(1).
@@ -67,15 +74,30 @@ func addDescendants(parentPID int, childMap map[int][]int, pids map[int]bool) {
 // CRITICAL: We protect ALL tmux sessions on ALL sockets. When multiple Gas Town
 // instances run on the same machine, each uses its own tmux socket. A single-socket
 // query would miss processes in other towns' sessions, causing cross-town kills.
-func getTmuxSessionPIDs() map[int]bool {
+// scanTmuxProtection builds the pane protection set by scanning the sockets in
+// socketDir. It returns the PID set plus a reliability flag: ok=false means
+// the TOWN socket could not be trusted (it exists on disk but enumeration
+// failed, or it enumerated zero panes). Callers must fail closed on ok=false.
+//
+// This is the hq-8cl (2026-11-22) mass-reap guard: during the gt-h9z
+// split-brain window the town socket had a live listener but no server, the
+// old collectPanePIDs swallowed the enumeration error, the protection set
+// silently came back empty, and the cleanup cycle SIGTERMed three live agents.
+// A stale FOREIGN socket (a dead personal tmux server) is benign: no town
+// protection depends on it, so it is skipped, not fatal.
+func scanTmuxProtection(socketDir, townSocketName string) (map[int]bool, bool) {
 	pids := make(map[int]bool)
 
 	// Build process tree once, shared across all socket scans
 	childMap := buildChildMap()
 
+	townSocketPath := ""
+	if townSocketName != "" {
+		townSocketPath = filepath.Join(socketDir, townSocketName)
+	}
+
 	// Scan all tmux sockets in the socket directory.
 	// Each Gas Town instance (and any personal tmux servers) gets its own socket.
-	socketDir := tmux.SocketDir()
 	entries, err := os.ReadDir(socketDir)
 	if err == nil {
 		for _, entry := range entries {
@@ -83,38 +105,143 @@ func getTmuxSessionPIDs() map[int]bool {
 				continue
 			}
 			socketPath := filepath.Join(socketDir, entry.Name())
-			collectPanePIDs(socketPath, childMap, pids)
-		}
-	}
-
-	// Also query the current town's socket via BuildCommand as a fallback.
-	// This handles non-standard socket locations (e.g. GT_TMUX_SOCKET override).
-	out, err := tmux.BuildCommand("list-panes", "-a", "-F", "#{pane_pid}").Output()
-	if err == nil {
-		for _, pidStr := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-			if pid, err := strconv.Atoi(pidStr); err == nil && pid > 0 {
-				pids[pid] = true
-				addDescendants(pid, childMap, pids)
+			_, cErr := collectPanePIDs(socketPath, childMap, pids)
+			if cErr != nil {
+				if socketPath == townSocketPath {
+					// Town socket exists on disk but cannot be enumerated:
+					// the protection set is unreliable. Fail closed.
+					return pids, false
+				}
+				// Foreign stale socket (dead personal tmux server): skip.
+				continue
 			}
 		}
 	}
 
-	return pids
+	// A town socket present in this dir that enumerated zero panes is
+	// indistinguishable from the gt-h9z "live listener, no server" state:
+	// fail closed. (A town socket that lives elsewhere, e.g. a TMUX_TMPDIR
+	// override, is checked by the -L query in getTmuxSessionPIDs.)
+	if townSocketName != "" {
+		if _, statErr := os.Stat(townSocketPath); statErr == nil && townPanesZero(socketDir, townSocketName) {
+			return pids, false
+		}
+	}
+
+	return pids, true
 }
 
-// collectPanePIDs queries a single tmux socket for all pane PIDs and adds them
-// (plus their descendant processes) to the protection set.
-func collectPanePIDs(socketPath string, childMap map[int][]int, pids map[int]bool) {
-	out, err := exec.Command("tmux", "-S", socketPath, "list-panes", "-a", "-F", "#{pane_pid}").Output()
-	if err != nil {
-		return
+// townPanesZero reports whether the town socket (present in socketDir)
+// enumerated zero panes — a live town always has at least one pane, and a
+// zero-pane live socket is indistinguishable from the gt-h9z
+// "live listener, no server" state.
+func townPanesZero(socketDir, townSocketName string) bool {
+	socketPath := filepath.Join(socketDir, townSocketName)
+	if _, err := os.Stat(socketPath); err != nil {
+		return false // town socket not in this dir; -L path or absent
 	}
+	n, err := countPanes(socketPath)
+	if err != nil {
+		return true // re-enumeration failed: treat as zero/unreliable
+	}
+	return n == 0
+}
+
+// getTmuxSessionPIDs returns the pane protection set plus a reliability flag.
+// ok=false means callers must abort the cleanup cycle (no signals). See
+// scanTmuxProtection for the failure model.
+func getTmuxSessionPIDs() (map[int]bool, bool) {
+	pids, ok := scanTmuxProtection(tmux.SocketDir(), tmux.GetDefaultSocket())
+	if !ok {
+		return pids, false
+	}
+
+	// Also query the current town's socket via BuildCommandContext as a
+	// fallback. This handles non-standard socket locations (e.g. a default
+	// socket not under SocketDir). Bounded: a wedged listener must error
+	// out, not hang the cleanup cycle. (BuildCommandContext builds the cmd
+	// correctly — never re-wrap probe.Path + probe.Args, which would
+	// duplicate the program name and run "tmux tmux ...".)
+	probeCtx, probeCancel := context.WithTimeout(context.Background(), tmuxEnumerateTimeout)
+	defer probeCancel()
+	probeCmd := tmux.BuildCommandContext(probeCtx, "list-panes", "-a", "-F", "#{pane_pid}")
+	probeCmd.WaitDelay = tmuxEnumerateTimeout
+	out, err := probeCmd.Output()
+	if err != nil {
+		// The town socket was not seen in the directory scan above (otherwise
+		// its health is already established). A failing -L query is dangerous
+		// (wedged/stale server: protection cannot be established) only when
+		// the town socket file exists in a location tmux would use. If it does
+		// not exist, no town tmux server is running, no live pane-protected
+		// agents can exist, and cleanup may safely proceed.
+		if townSocketFileExists(tmux.GetDefaultSocket()) {
+			return pids, false
+		}
+		return pids, true // no town server: nothing to protect
+	}
+	childMap := buildChildMap()
 	for _, pidStr := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 		if pid, err := strconv.Atoi(pidStr); err == nil && pid > 0 {
 			pids[pid] = true
 			addDescendants(pid, childMap, pids)
 		}
 	}
+	return pids, true
+}
+
+// countPanes enumerates pane PIDs on a socket, returning the count.
+func countPanes(socketPath string) (int, error) {
+	n, err := collectPanePIDs(socketPath, map[int][]int{}, make(map[int]bool))
+	return n, err
+}
+
+// townSocketFileExists reports whether the town socket file exists in any
+// location tmux would use for the configured default socket (the /tmp/tmux-<uid>
+// dir, or $TMUX_TMPDIR/tmux-<uid> when overridden).
+func townSocketFileExists(name string) bool {
+	if name == "" {
+		return false
+	}
+	candidates := []string{filepath.Join(tmux.SocketDir(), name)}
+	if tmpDir := os.Getenv("TMUX_TMPDIR"); tmpDir != "" {
+		candidates = append(candidates, filepath.Join(tmpDir, fmt.Sprintf("tmux-%d", os.Getuid()), name))
+	}
+	for _, c := range candidates {
+		if _, err := os.Stat(c); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// collectPanePIDs queries a single tmux socket for all pane PIDs and adds them
+// (plus their descendant processes) to the protection set. It returns the
+// number of panes found. An error means the socket file exists but could not
+// be enumerated (no live server, or a split-brain listener) — callers decide
+// whether that is fatal based on whose socket it is.
+func collectPanePIDs(socketPath string, childMap map[int][]int, pids map[int]bool) (int, error) {
+	if _, err := os.Stat(socketPath); os.IsNotExist(err) {
+		return 0, nil // no server on this socket: benign
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), tmuxEnumerateTimeout)
+	defer cancel()
+	probeCmd := exec.CommandContext(ctx, "tmux", "-S", socketPath, "list-panes", "-a", "-F", "#{pane_pid}")
+	// WaitDelay guarantees Output() returns after the kill even if a stuck
+	// I/O copy goroutine keeps a pipe open (the wedged-listener shape).
+	probeCmd.WaitDelay = tmuxEnumerateTimeout
+	out, err := probeCmd.Output()
+	if err != nil {
+		return 0, fmt.Errorf("enumerate tmux socket %s: %w", socketPath, err)
+	}
+	n := 0
+	for _, pidStr := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		if pid, err := strconv.Atoi(pidStr); err == nil && pid > 0 {
+			pids[pid] = true
+			addDescendants(pid, childMap, pids)
+			n++
+		}
+	}
+	return n, nil
 }
 
 // getACPSessionPIDs returns a set of PIDs belonging to active ACP (Agent Client Protocol) sessions.
@@ -440,7 +567,12 @@ type OrphanedProcess struct {
 func FindOrphanedClaudeProcesses() ([]OrphanedProcess, error) {
 	// Get PIDs belonging to valid Gas Town tmux sessions.
 	// These should not be killed even if they show TTY "?" during startup.
-	protectedPIDs := getTmuxSessionPIDs()
+	protectedPIDs, ok := getTmuxSessionPIDs()
+	if !ok {
+		// Fail closed (hq-8cl): the protection set cannot be trusted, so no
+		// process may be signaled this cycle.
+		return nil, fmt.Errorf("tmux protection set unreliable; skipping orphan scan (fail-closed)")
+	}
 
 	// Also protect ACP sessions (opencode agents running outside tmux)
 	// ACP sessions have their own lifecycle management and should not be killed
@@ -550,7 +682,11 @@ type ZombieProcess struct {
 // are interactive terminal sessions, not zombies.
 func FindZombieClaudeProcesses() ([]ZombieProcess, error) {
 	// Get ALL valid PIDs (panes + their children) from active tmux sessions
-	validPIDs := getTmuxSessionPIDs()
+	validPIDs, ok := getTmuxSessionPIDs()
+	if !ok {
+		// Fail closed (hq-8cl): no signals when the protection set is unreliable.
+		return nil, fmt.Errorf("tmux protection set unreliable; skipping zombie scan (fail-closed)")
+	}
 
 	// Also protect ACP sessions (opencode agents running outside tmux)
 	// ACP sessions have their own lifecycle management and should not be killed
@@ -899,7 +1035,11 @@ func isProcessStillOrphaned(pid int) bool {
 		return false
 	}
 
-	// Re-check against current tmux session PIDs
-	protectedPIDs := getTmuxSessionPIDs()
+	// Re-check against current tmux session PIDs. If the protection set is
+	// unreliable we cannot confirm orphan status — fail closed (no signal).
+	protectedPIDs, ok := getTmuxSessionPIDs()
+	if !ok {
+		return false
+	}
 	return !protectedPIDs[pid]
 }
