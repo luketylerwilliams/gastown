@@ -27,6 +27,10 @@ func TestPluginRunRecord(t *testing.T) {
 	}
 }
 
+// TestRecordRunCreatesAndClosesReceipt pins the hq-scrh behavior: receipts
+// are created on the TRACKED plane (no --ephemeral) and closed immediately.
+// Ephemeral (wisp-plane) receipts are dolt_ignored and get wiped by any
+// working-set reset, which silently breaks the daemon cooldown gate.
 func TestRecordRunCreatesAndClosesReceipt(t *testing.T) {
 	townRoot := t.TempDir()
 	binDir := t.TempDir()
@@ -67,7 +71,7 @@ func TestRecordRunCreatesAndClosesReceipt(t *testing.T) {
 	}
 	log := string(data)
 	for _, want := range []string{
-		"create --ephemeral --json -t chore --title=tool-updater: failed=brew",
+		"create --json -t chore --title=tool-updater: failed=brew",
 		"-l type:plugin-run",
 		"-l plugin:tool-updater",
 		"-l result:warning",
@@ -79,6 +83,15 @@ func TestRecordRunCreatesAndClosesReceipt(t *testing.T) {
 		if !strings.Contains(log, want) {
 			t.Fatalf("fake bd log missing %q in:\n%s", want, log)
 		}
+	}
+
+	// hq-scrh guard: --ephemeral must NOT appear anywhere in the receipt
+	// write path. Ephemeral receipts live on the dolt_ignored wisp plane,
+	// which working-set resets (dolt merge/squash, server recreation,
+	// `gt up --restore`) wipe with no audit trail — silently breaking the
+	// daemon cooldown gate and `gt plugin history`.
+	if strings.Contains(log, "--ephemeral") {
+		t.Fatalf("RecordRun must not create ephemeral receipts (hq-scrh), got:\n%s", log)
 	}
 }
 
