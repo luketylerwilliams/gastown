@@ -27,11 +27,10 @@ const (
 	dogCloseRetryDelay  = 500 * time.Millisecond
 )
 
-// closeWisp runs `bd close <id>` (plus any extra args) with bounded retries so a
-// transient Dolt error does not leave the wisp open. Returns the final error if
+// runBdRetry runs `bd <args...>` with bounded retries so a transient Dolt
+// error does not turn into a permanent failure. Returns the final error if
 // every attempt fails.
-func (dm *dogMol) closeWisp(id string, extra ...string) error {
-	args := append([]string{"close", id}, extra...)
+func (dm *dogMol) runBdRetry(args ...string) error {
 	var err error
 	for attempt := 1; attempt <= dogCloseMaxAttempts; attempt++ {
 		if _, err = dm.runBd(args...); err == nil {
@@ -42,6 +41,13 @@ func (dm *dogMol) closeWisp(id string, extra ...string) error {
 		}
 	}
 	return err
+}
+
+// closeWisp runs `bd close <id>` (plus any extra args) with bounded retries so a
+// transient Dolt error does not leave the wisp open. Returns the final error if
+// every attempt fails.
+func (dm *dogMol) closeWisp(id string, extra ...string) error {
+	return dm.runBdRetry(append([]string{"close", id}, extra...)...)
 }
 
 // dogMol tracks a molecule (wisp) lifecycle for a daemon dog patrol.
@@ -105,9 +111,17 @@ func (dm *dogMol) closeStep(stepSlug string) {
 		return
 	}
 
-	if err := dm.closeWisp(stepID); err != nil {
-		dm.logger.Printf("dog_molecule: close step %s (%s) failed after %d attempts (non-fatal): %v", stepSlug, stepID, dogCloseMaxAttempts, err)
+	// The step's work is already done, so a "blocked by an open sibling"
+	// refusal is a molecule-formula artifact, not a real gate: escalate to
+	// --force instead of burning the 3-retry cycle and leaving the close to
+	// the teardown sweep (hq-wa6h).
+	forced, err := dm.closeChildOrForce(stepID)
+	if err != nil {
+		dm.logger.Printf("dog_molecule: close step %s (%s) failed (non-fatal): %v", stepSlug, stepID, err)
 		return
+	}
+	if forced {
+		dm.logger.Printf("dog_molecule: close step %s (%s) required --force (blocked by open sibling)", stepSlug, stepID)
 	}
 }
 
@@ -139,8 +153,14 @@ func (dm *dogMol) close() {
 	// Close any step wisps that were never explicitly closed/failed.
 	dm.closeRemainingSteps()
 
-	if err := dm.closeWisp(dm.rootID); err != nil {
-		dm.logger.Printf("dog_molecule: close root %s failed after %d attempts (non-fatal): %v", dm.rootID, dogCloseMaxAttempts, err)
+	// The root can still carry open children that the remaining-steps sweep
+	// could not clear (e.g. blocked by something outside this molecule).
+	// The molecule is being torn down, so a deterministic "cannot close"
+	// refusal is escalated to --force instead of being retried (hq-wa6h).
+	if forced, err := dm.closeChildOrForce(dm.rootID); err != nil {
+		dm.logger.Printf("dog_molecule: close root %s failed (non-fatal): %v", dm.rootID, err)
+	} else if forced {
+		dm.logger.Printf("dog_molecule: close root %s required --force (open children survived sweep)", dm.rootID)
 	}
 }
 
@@ -164,23 +184,69 @@ func (dm *dogMol) closeRemainingSteps() {
 		return
 	}
 
+	// Close likely-leaf children first so that a sibling blocked by another
+	// sibling in the same set sees its blocker already closed. (The children
+	// JSON carries no blocked-by edges, so this is a creation-time heuristic,
+	// not a true topological order — see orderChildrenLeafFirst.)
 	closed := 0
-	for _, child := range children {
+	forced := 0
+	for _, child := range orderChildrenLeafFirst(children) {
 		if child.ID == "" || child.Status == "" {
 			continue
 		}
 		// Close any child that is still open/hooked/in_progress.
 		if child.Status == "open" || child.Status == "hooked" || child.Status == "in_progress" {
-			if err := dm.closeWisp(child.ID); err != nil {
-				dm.logger.Printf("dog_molecule: closeRemainingSteps: close %s failed after %d attempts: %v", child.ID, dogCloseMaxAttempts, err)
-			} else {
-				closed++
+			wasForced, err := dm.closeChildOrForce(child.ID)
+			if err != nil {
+				dm.logger.Printf("dog_molecule: closeRemainingSteps: close %s failed: %v", child.ID, err)
+				continue
+			}
+			closed++
+			if wasForced {
+				forced++
 			}
 		}
 	}
 	if closed > 0 {
-		dm.logger.Printf("dog_molecule: closeRemainingSteps: closed %d orphan step wisp(s) under %s", closed, dm.rootID)
+		dm.logger.Printf("dog_molecule: closeRemainingSteps: closed %d orphan step wisp(s) under %s (%d via --force)", closed, dm.rootID, forced)
 	}
+}
+
+// closeChildOrForce closes a step wisp, escalating to --force as soon as the
+// plain close hits a deterministic "cannot close" refusal (blocked by an open
+// sibling, a dangling ref to a purged issue, or a blocked-by cycle — the leak
+// shape observed in hq-wa6h). Retrying that refusal is pure log spam: it
+// cannot clear until the blocker is closed, and in a tearing-down molecule
+// the edge is dangling by definition. The 3-attempt retry loop (closeWisp)
+// is preserved for the transient error class, which is the class it was added
+// for (gt-ye21).
+//
+// Returns (forced, error): forced reports that the close only succeeded via
+// --force, so callers can log the escalation.
+func (dm *dogMol) closeChildOrForce(id string) (bool, error) {
+	// Single plain attempt first: the common case succeeds here.
+	if _, err := dm.runBd("close", id); err == nil {
+		return false, nil
+	} else if isForciblyCloseable(err) {
+		// Deterministic refusal (blocked by an open sibling, a dangling ref
+		// to a purged issue, or a blocked-by cycle): no amount of plain
+		// retrying clears it, so escalate to --force immediately instead of
+		// burning the retry cycle (the hq-wa6h log storm). The force path
+		// keeps the bounded retry loop in case the refusal itself was
+		// transient Dolt noise.
+		return true, dm.runBdRetry("close", id, "--force")
+	}
+	// Transient class (gt-ye21): continue the bounded retry loop.
+	var retryErr error
+	for attempt := 2; attempt <= dogCloseMaxAttempts; attempt++ {
+		if _, retryErr = dm.runBd("close", id); retryErr == nil {
+			return false, nil
+		}
+		if attempt < dogCloseMaxAttempts {
+			time.Sleep(time.Duration(attempt) * dogCloseRetryDelay)
+		}
+	}
+	return false, retryErr
 }
 
 // discoverSteps lists children of the root wisp and maps step slugs to IDs.
@@ -257,9 +323,46 @@ func (dm *dogMol) discoverSteps() {
 // childInfo holds fields from child wisp JSON used by discoverSteps and
 // closeRemainingSteps.
 type childInfo struct {
-	ID     string `json:"id"`
-	Title  string `json:"title"`
-	Status string `json:"status"`
+	ID        string `json:"id"`
+	Title     string `json:"title"`
+	Status    string `json:"status"`
+	CreatedAt string `json:"created_at"`
+}
+
+// orderChildrenLeafFirst returns the children ordered so that likely-leaf
+// nodes are closed first. bd's --children --json carries no blocked-by
+// edges, so a true topological order is not available; creation time is the
+// available proxy. In a molecule pour, children created later are the
+// downstream steps that depend on (are blocked by) the earlier ones, so a
+// later-created child has more to block it than a blocker does — closing it
+// first is the more likely "leaf-first" move and reduces forced closes.
+//
+// Stable: children with equal/missing created_at keep their parsed (bd)
+// order, so the sort is total and deterministic for a given bd output.
+func orderChildrenLeafFirst(children []childInfo) []childInfo {
+	ordered := make([]childInfo, len(children))
+	copy(ordered, children)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		return ordered[i].CreatedAt > ordered[j].CreatedAt
+	})
+	return ordered
+}
+
+// isForciblyCloseable reports whether a bd close failure is the deterministic
+// "cannot close ..." class (blocked by an open issue, or a parent with open
+// children) as opposed to a transient backend error. The retry loop in
+// closeWisp already handles the transient class; the deterministic class is
+// only resolved by closing the blocker or by --force, so retrying it just
+// burns 3 failed bd calls per node per patrol cycle (the hq-wa6h log storm).
+// The single prefix check covers both of bd's message shapes:
+//
+//	"cannot close blocked issue: X is blocked by [Y] (use --force to override)"
+//	"cannot close X: N open child issue(s); close children first or use --force to override"
+func isForciblyCloseable(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(err.Error(), "cannot close")
 }
 
 // parseChildrenJSON parses the output of `bd show <id> --children --json`.
