@@ -482,6 +482,19 @@ func (m *SessionManager) Start(polecat string, opts SessionStartOptions) error {
 		return fmt.Errorf("creating session: %w", err)
 	}
 
+	// hq-d5tpz: set remain-on-exit ON immediately after session creation so a
+	// dead polecat pane is retained for forensic classification (exit status,
+	// scrollback, pane env) instead of the session self-deleting with zero
+	// trace per death. Mirrors the refinery-plane alignment (hq-p0aam, daemon
+	// liveness sweep) and the deacon spawn (PATCH-010, deacon/manager.go).
+	// Non-fatal: a roe set failure degrades to today's behavior (session
+	// self-deletes), never blocks spawn. Detection paths already handle a
+	// live session with a dead agent: Start() above kills+recreates
+	// (hq-k1ot/gt-jn40ft), the pane-died hook (gt log crash) still fires, and
+	// the witness/daemon polecat reaping treats dead panes as respawn
+	// candidates (acceptance: polecat-plane kill-test gates per hq-d5tpz).
+	_ = m.tmux.SetRemainOnExit(sessionID, true)
+
 	// Record agent's pane_id for ZFC-compliant liveness checks (gt-qmsx).
 	// Declared pane identity replaces process-tree inference in IsRuntimeRunning
 	// and FindAgentPane. Legacy sessions without GT_PANE_ID fall back to scanning.
