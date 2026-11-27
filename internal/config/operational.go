@@ -35,20 +35,20 @@ const (
 
 // Daemon defaults.
 const (
-	DefaultMassDeathWindow                 = 30 * time.Second
-	DefaultMassDeathThreshold              = 3
-	DefaultDogIdleSessionTimeout           = 1 * time.Hour
-	DefaultPolecatIdleSessionTimeout       = 15 * time.Minute
-	DefaultDogIdleRemoveTimeout            = 4 * time.Hour
-	DefaultStaleWorkingTimeout             = 2 * time.Hour
-	DefaultMaxDogPoolSize                  = 4
-	DefaultMaxLifecycleMessageAge          = 6 * time.Hour
-	DefaultSyncFailureEscalationThreshold  = 3
-	DefaultDoctorMolCooldown               = 5 * time.Minute
-	DefaultRecoveryHeartbeatInterval       = 3 * time.Minute
-	DefaultBootSpawnCooldown               = 2 * time.Minute
-	DefaultBootIdleSuppression             = 15 * time.Minute
-	DefaultDeaconGracePeriod               = 5 * time.Minute
+	DefaultMassDeathWindow                = 30 * time.Second
+	DefaultMassDeathThreshold             = 3
+	DefaultDogIdleSessionTimeout          = 1 * time.Hour
+	DefaultPolecatIdleSessionTimeout      = 15 * time.Minute
+	DefaultDogIdleRemoveTimeout           = 4 * time.Hour
+	DefaultStaleWorkingTimeout            = 2 * time.Hour
+	DefaultMaxDogPoolSize                 = 4
+	DefaultMaxLifecycleMessageAge         = 6 * time.Hour
+	DefaultSyncFailureEscalationThreshold = 3
+	DefaultDoctorMolCooldown              = 5 * time.Minute
+	DefaultRecoveryHeartbeatInterval      = 3 * time.Minute
+	DefaultBootSpawnCooldown              = 2 * time.Minute
+	DefaultBootIdleSuppression            = 15 * time.Minute
+	DefaultDeaconGracePeriod              = 5 * time.Minute
 
 	// Pressure check defaults — fully opt-in. All zero = disabled.
 	// Configure in settings/config.json under operational.daemon to enable.
@@ -60,33 +60,40 @@ const (
 
 // Deacon defaults.
 const (
-	DefaultDeaconPingTimeout               = 30 * time.Second
-	DefaultDeaconConsecutiveFailures       = 3
-	DefaultDeaconCooldown                  = 5 * time.Minute
-	DefaultDeaconHeartbeatStaleThreshold   = 5 * time.Minute
+	DefaultDeaconPingTimeout             = 30 * time.Second
+	DefaultDeaconConsecutiveFailures     = 3
+	DefaultDeaconCooldown                = 5 * time.Minute
+	DefaultDeaconHeartbeatStaleThreshold = 5 * time.Minute
 	// DefaultDeaconHeartbeatVeryStale must leave margin above the patrol
 	// await-signal backoff max (15m) plus slow-model wake+boot time. The
 	// 20m value left only 5m of headroom and killed legitimate long turns
 	// on the 27B local backend (hq-wisp-gm6 RCA: kills at 26m with a ~13m
 	// near-miss margin); 30m restores it. Config-driven via
 	// operational.deacon.heartbeat_very_stale_threshold (hq-asfp).
-	DefaultDeaconHeartbeatVeryStale        = 30 * time.Minute
+	DefaultDeaconHeartbeatVeryStale = 30 * time.Minute
 	// DefaultDeaconBusyKillChecks bounds the busy-aware kill deferral: after
 	// this many consecutive ticks with pane progress, a very-stale deacon is
 	// killed anyway (a continuously active deacon that never writes a
 	// heartbeat has violated heartbeat discipline for far longer than the
 	// very-stale threshold).
-	DefaultDeaconBusyKillChecks            = 4
-	DefaultMaxRedispatches                 = 3
-	DefaultRedispatchCooldown              = 5 * time.Minute
-	DefaultMaxFeedsPerCycle                = 3
-	DefaultFeedCooldown                    = 10 * time.Minute
+	DefaultDeaconBusyKillChecks = 4
+	// DefaultDeaconConsecutiveNudgeFailures bounds the nudge-only recovery
+	// tier: a plain-Enter nudge cannot unfreeze a frozen pane (Class-B
+	// provider-edge stream hangs, 2026-11-27: 7/9 episodes failed nudges
+	// with 7-16m organic recovery). After this many consecutive NudgeSession
+	// failures the daemon force-restarts the session (kill + respawn)
+	// instead of nudging a dead pane. (hq-c4b3w)
+	DefaultDeaconConsecutiveNudgeFailures = 3
+	DefaultMaxRedispatches                = 3
+	DefaultRedispatchCooldown             = 5 * time.Minute
+	DefaultMaxFeedsPerCycle               = 3
+	DefaultFeedCooldown                   = 10 * time.Minute
 )
 
 // Polecat defaults.
 const (
-	DefaultPolecatHeartbeatStale = 3 * time.Minute
-	DefaultPolecatDoltMaxRetries = 10
+	DefaultPolecatHeartbeatStale  = 3 * time.Minute
+	DefaultPolecatDoltMaxRetries  = 10
 	DefaultPolecatDoltBaseBackoff = 500 * time.Millisecond
 	DefaultPolecatDoltBackoffMax  = 30 * time.Second
 	DefaultPolecatPendingMaxAge   = 5 * time.Minute
@@ -122,9 +129,9 @@ const (
 	DefaultWitnessStartupStallThreshold  = 90 * time.Second
 	DefaultWitnessStartupActivityGrace   = 60 * time.Second
 	DefaultWitnessMaxBeadRespawns        = 3
-	DefaultWitnessDoneIntentStuckTimeout    = 60 * time.Second
-	DefaultWitnessDoneIntentRecentGrace     = 30 * time.Second
-	DefaultWitnessHeartbeatStartupGrace     = 5 * time.Minute
+	DefaultWitnessDoneIntentStuckTimeout = 60 * time.Second
+	DefaultWitnessDoneIntentRecentGrace  = 30 * time.Second
+	DefaultWitnessHeartbeatStartupGrace  = 5 * time.Minute
 )
 
 // LoadOperationalConfig loads operational config from a town root.
@@ -498,6 +505,18 @@ func (d *DeaconThresholds) BusyKillChecksD() int {
 		}
 	}
 	return DefaultDeaconBusyKillChecks
+}
+
+// ConsecutiveNudgeFailuresV returns the configured or default consecutive
+// nudge-failure limit. (hq-c4b3w: bounds the nudge-only recovery tier before
+// the daemon force-restarts the session.)
+func (d *DeaconThresholds) ConsecutiveNudgeFailuresV() int {
+	if d != nil && d.ConsecutiveNudgeFailures != nil {
+		if *d.ConsecutiveNudgeFailures > 0 {
+			return *d.ConsecutiveNudgeFailures
+		}
+	}
+	return DefaultDeaconConsecutiveNudgeFailures
 }
 
 // MaxRedispatchesV returns the configured or default max redispatches.
