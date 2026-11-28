@@ -11,6 +11,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/steveyegge/gastown/internal/scheduler"
+
 	"github.com/gofrs/flock"
 	"github.com/steveyegge/gastown/internal/beads"
 	"github.com/steveyegge/gastown/internal/config"
@@ -127,14 +129,27 @@ func buildSchedulerDispatchPlan(townRoot string, batchOverride int, cleanup bool
 	}
 
 	ready := readySlingContextsFromAssessments(assessments)
+
+	// Filter out beads whose TargetRig is in mayor RE-HOLD state (hq-glkml).
+	// A rig in hold has its dispatch suppressed even when the town-level
+	// scheduler is running; the hold file (<townRoot>/.runtime/rig-hold/<rig>.json)
+	// is the operator/mayor-authoritative gate. Skipped beads are logged and
+	// reported in the plan's Reason so the audit gap is visible.
+	ready, heldSkipped := filterRigHoldBeads(townRoot, ready)
+	if heldSkipped > 0 {
+		fmt.Fprintf(os.Stderr, "%s dispatch_skip reason=rig_hold held=%d\n",
+			style.Dim.Render("○"), heldSkipped)
+	}
 	dispatchPlan := capacity.PlanDispatch(snapshot.Free, batchSize, ready)
 	if len(ready) > 0 {
 		switch {
 		case state.Paused:
-			dispatchPlan = capacity.DispatchPlan{Skipped: len(ready), Reason: "paused"}
+			dispatchPlan = capacity.DispatchPlan{Skipped: len(ready) + heldSkipped, Reason: "paused"}
 		case maxPolecats <= 0:
-			dispatchPlan = capacity.DispatchPlan{Skipped: len(ready), Reason: "direct-mode"}
+			dispatchPlan = capacity.DispatchPlan{Skipped: len(ready) + heldSkipped, Reason: "direct-mode"}
 		}
+	} else if heldSkipped > 0 {
+		dispatchPlan = capacity.DispatchPlan{Skipped: heldSkipped, Reason: "rig-hold"}
 	}
 
 	return &schedulerDispatchPlan{
@@ -677,6 +692,41 @@ func readySlingContextsFromAssessments(assessments []scheduledContextAssessment)
 	}
 
 	return result
+}
+
+// filterRigHoldBeads removes beads whose TargetRig is in mayor RE-HOLD state
+// (hq-glkml). The hold file is operator/mayor-authoritative and lives at
+// <townRoot>/.runtime/rig-hold/<rig>.json. A bead with no TargetRig (town-level
+// bead) is never filtered. The returned count reports how many beads were
+// skipped so the caller can surface the audit reason.
+func filterRigHoldBeads(townRoot string, beads []capacity.PendingBead) ([]capacity.PendingBead, int) {
+	if len(beads) == 0 {
+		return beads, 0
+	}
+	// Cache hold lookups per rig to avoid repeated disk reads within one tick.
+	holdCache := map[string]bool{}
+	var result []capacity.PendingBead
+	held := 0
+	for _, b := range beads {
+		if b.TargetRig == "" {
+			result = append(result, b)
+			continue
+		}
+		isHeld, ok := holdCache[b.TargetRig]
+		if !ok {
+			// IsRigHeld returns (true, hold, nil) only when paused=true;
+			// (false, nil, nil) when absent; non-nil error is fail-closed (treat as held).
+			isHeld, _, err := scheduler.IsRigHeld(townRoot, b.TargetRig)
+			isHeld = isHeld || err != nil
+			holdCache[b.TargetRig] = isHeld
+		}
+		if isHeld {
+			held++
+			continue
+		}
+		result = append(result, b)
+	}
+	return result, held
 }
 
 // dispatchSingleBead dispatches one scheduled bead via executeSling.

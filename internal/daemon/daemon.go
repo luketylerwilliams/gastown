@@ -2422,6 +2422,7 @@ func (d *Daemon) sweepZombieSessions() {
 			} else if now.Sub(first) >= zombieGrace {
 				delete(d.zombieFirstSeen, name)
 				d.logger.Printf("Reaping zombie session %s (dead pane persisted %v, hq-hpd1)", name, now.Sub(first))
+				d.logSessionKill(name, name, "zombie: dead agent pane (handoff-pane-death, hq-hpd1)", "daemon zombie sweep")
 				_ = events.LogFeed(events.TypeSessionDeath, name,
 					events.SessionDeathPayload(name, name, "zombie: dead agent pane (handoff-pane-death, hq-hpd1)", "daemon zombie sweep"))
 				if err := d.tmux.KillSessionWithProcesses(name); err != nil {
@@ -2666,6 +2667,7 @@ func (d *Daemon) killDefaultPrefixGhosts() {
 		exists, _ := d.tmux.HasSession(ghostName)
 		if exists {
 			d.logger.Printf("Killing ghost session %s (default prefix, stale registry artifact)", ghostName)
+			d.logSessionKill(ghostName, "daemon", "default-prefix ghost", "daemon ghost sweep")
 			if err := d.tmux.KillSessionWithProcesses(ghostName); err != nil {
 				d.logger.Printf("Error killing ghost session %s: %v", ghostName, err)
 			}
@@ -2702,6 +2704,7 @@ func (d *Daemon) killDefaultPrefixGhosts() {
 				} else {
 					// Both exist — ghost is definitely a duplicate, kill it.
 					d.logger.Printf("Killing duplicate ghost polecat session %s (correct session %s exists)", ghostName, correctName)
+					d.logSessionKill(ghostName, "daemon", "duplicate-default-prefix ghost", "daemon ghost sweep")
 					if err := d.tmux.KillSessionWithProcesses(ghostName); err != nil {
 						d.logger.Printf("Error killing ghost session %s: %v", ghostName, err)
 					}
@@ -3632,10 +3635,47 @@ func (d *Daemon) reapIdlePolecat(rigName, polecatName string, timeout time.Durat
 	}
 }
 
+// recentActivityFresh reports whether the given tmux session has had output
+// (window_activity / session_activity) within the last maxAge. Used as a
+// fail-safe fresh-activity gate before any polecat kill/respawn (hq-5gbgd).
+// A session whose activity is unreadable or returns zero is treated as
+// FRESH (do not kill) — the gate errs on the side of survival.
+func (d *Daemon) recentActivityFresh(sessionName string, maxAge time.Duration) bool {
+	if d.tmux == nil {
+		return true
+	}
+	lastActivity, err := d.tmux.GetSessionActivity(sessionName)
+	if err != nil || lastActivity.IsZero() {
+		// Unreadable / zero — err on the side of survival.
+		return true
+	}
+	return time.Since(lastActivity) < maxAge
+}
+
+// logSessionKill emits a structured audit event for every kill/respawn path
+// that touches a polecat session (hq-5gbgd, closes hq-wod8l class gap).
+func (d *Daemon) logSessionKill(sessionName, actor, reason, source string) {
+	_ = events.LogAudit(events.TypeSessionDeath, actor, map[string]interface{}{
+		"session": sessionName,
+		"reason":  reason,
+		"source":  source,
+	})
+}
+
 // killIdlePolecat terminates an idle polecat session and cleans up.
 func (d *Daemon) killIdlePolecat(rigName, polecatName, sessionName string, idleDuration, timeout time.Duration, reason string) {
+	// hq-5gbgd: fail-safe fresh-activity gate — if the session has had recent
+	// tmux activity (within the timeout window), do not kill. The default
+	// post-activity check already runs in the caller (heartbeat fresh + agent
+	// alive); this is the final gate before the kill.
+	if d.recentActivityFresh(sessionName, timeout) {
+		d.logger.Printf("Skipping kill of idle polecat %s/%s (state=%s) — recent activity within %v (hq-5gbgd fresh-activity gate)",
+			rigName, polecatName, reason, timeout)
+		return
+	}
 	d.logger.Printf("Reaping idle polecat %s/%s (state=%s, idle %v, threshold %v)",
 		rigName, polecatName, reason, idleDuration.Truncate(time.Second), timeout)
+	d.logSessionKill(sessionName, fmt.Sprintf("%s/polecats/%s", rigName, polecatName), reason, "daemon idle-reap")
 
 	// Kill the tmux session (and all descendant processes)
 	if err := d.tmux.KillSessionWithProcesses(sessionName); err != nil {
