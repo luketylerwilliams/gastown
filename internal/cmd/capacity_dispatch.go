@@ -842,12 +842,21 @@ func listAllSlingContextRecords(townRoot string) ([]slingContextRecord, error) {
 	if err != nil {
 		return nil, err
 	}
+	failCount := 0
+	var lastErr error
 	for _, dir := range dirs {
 		beadsDir := beads.ResolveBeadsDir(dir)
 		b := beads.NewWithBeadsDir(dir, beadsDir)
 		contexts, err := b.ListOpenSlingContexts()
 		if err != nil {
-			return nil, fmt.Errorf("listing sling contexts in %s: %w", beadsDir, err)
+			// hq-7wvzp: a single unreadable workspace (e.g. invalid Dolt DB
+			// name in a deploy backup skeleton) must not break the whole
+			// dispatch plan. Warn and skip; hard-fail only if ALL fail.
+			failCount++
+			lastErr = err
+			fmt.Fprintf(os.Stderr, "%s Warning: listing sling contexts failed for %s, skipping: %v\n",
+				style.Dim.Render("⚠"), dir, err)
+			continue
 		}
 		for _, ctx := range contexts {
 			key := beadsDir + "\x00" + ctx.ID
@@ -857,6 +866,9 @@ func listAllSlingContextRecords(townRoot string) ([]slingContextRecord, error) {
 			seen[key] = true
 			records = append(records, slingContextRecord{issue: ctx, workDir: dir, beadsDir: beadsDir})
 		}
+	}
+	if failCount == len(dirs) && failCount > 0 {
+		return nil, fmt.Errorf("listing sling contexts: all %d beads dirs failed (last: %w)", failCount, lastErr)
 	}
 	return records, nil
 }

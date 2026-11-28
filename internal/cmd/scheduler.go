@@ -435,6 +435,12 @@ func beadsSearchDirs(townRoot string) ([]string, error) {
 		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") || e.Name() == "mayor" || e.Name() == "settings" {
 			continue
 		}
+		// Skip backup/orphan skeletons (hq-7wvzp): deploy-time *.bak-* dirs
+		// often point at Dolt DBs with invalid names and must not enter the
+		// scheduler beads scan.
+		if isSchedulerBackupDirName(e.Name()) {
+			continue
+		}
 		rigDir := filepath.Join(townRoot, e.Name())
 		beadsDir := filepath.Join(rigDir, ".beads")
 		if _, err := os.Stat(beadsDir); err == nil && !seen[rigDir] {
@@ -449,6 +455,13 @@ func beadsSearchDirs(townRoot string) ([]string, error) {
 		}
 	}
 	return dirs, nil
+}
+
+// isSchedulerBackupDirName reports whether a town-root directory name looks
+// like a backup/orphan skeleton (e.g. "darkstate_teams_assistant.bak-1795628798")
+// rather than a live rig. Such dirs carry invalid Dolt DB names (dots/hyphens).
+func isSchedulerBackupDirName(name string) bool {
+	return strings.Contains(name, ".bak")
 }
 
 // countActivePolecats counts all running polecat tmux sessions across all rigs.

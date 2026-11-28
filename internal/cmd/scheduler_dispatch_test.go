@@ -90,19 +90,82 @@ func TestValidateDryRunDispatchPlanMarksAllInvalidAsValidation(t *testing.T) {
 	}
 }
 
-func TestListAllSlingContextRecordsFailsOnPartialScanFailure(t *testing.T) {
+func TestListAllSlingContextRecordsSkipsPartialScanFailure(t *testing.T) {
+	// hq-7wvzp: one unreadable workspace (invalid Dolt DB name, backup
+	// skeleton, etc.) must warn-and-skip, not hard-fail the dispatch plan.
 	townRoot := setupSchedulerScanFailureTown(t)
 
-	_, err := listAllSlingContextRecords(townRoot)
-	if err == nil {
-		t.Fatal("partial sling-context scan failure should fail closed")
+	records, err := listAllSlingContextRecords(townRoot)
+	if err != nil {
+		t.Fatalf("partial sling-context scan failure should warn-and-skip, got: %v", err)
 	}
-	if !strings.Contains(err.Error(), "listing sling contexts") || !strings.Contains(err.Error(), filepath.Join("rig", ".beads")) {
-		t.Fatalf("error = %q, want explicit context scan failure", err.Error())
+	for _, rec := range records {
+		if strings.Contains(rec.beadsDir, filepath.Join("rig", ".beads")) {
+			t.Fatalf("failing dir should have been skipped, got record from %s", rec.beadsDir)
+		}
 	}
 }
 
-func TestAreScheduledFailsClosedOnContextScanFailure(t *testing.T) {
+func TestListAllSlingContextRecordsFailsOnAllScanFailure(t *testing.T) {
+	// Hard-fail only when EVERY scanned dir fails.
+	townRoot := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(townRoot, ".beads"), 0755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	installFakeBD(t, `#!/bin/sh
+echo "scan failed" >&2
+exit 7
+`)
+
+	_, err := listAllSlingContextRecords(townRoot)
+	// All dirs fail => hard error surfaces wrapped by the scheduler context
+	// cleanup path (hq-7wvzp keeps fail-closed only for total scan failure).
+	if err == nil {
+		t.Fatal("all-dirs scan failure should fail closed")
+	}
+	if !strings.Contains(err.Error(), "beads dirs failed") {
+		t.Fatalf("error = %q, want explicit all-dirs failure", err.Error())
+	}
+}
+
+func TestBeadsSearchDirsSkipsBackupSkeletons(t *testing.T) {
+	// hq-7wvzp: *.bak-* deploy skeletons must not enter the scheduler scan.
+	townRoot := t.TempDir()
+	for _, dir := range []string{
+		filepath.Join(townRoot, ".beads"),
+		filepath.Join(townRoot, "rig", ".beads"),
+		filepath.Join(townRoot, "rig.bak-1795628798", ".beads"),
+		filepath.Join(townRoot, "rig2.bak", ".beads"),
+	} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+
+	dirs, err := beadsSearchDirs(townRoot)
+	if err != nil {
+		t.Fatalf("beadsSearchDirs: %v", err)
+	}
+	for _, d := range dirs {
+		base := filepath.Base(d)
+		if strings.Contains(base, ".bak") {
+			t.Fatalf("backup skeleton dir entered scheduler scan: %s", d)
+		}
+	}
+	foundRig := false
+	for _, d := range dirs {
+		if filepath.Base(d) == "rig" {
+			foundRig = true
+		}
+	}
+	if !foundRig {
+		t.Fatalf("live rig dir missing from scan: %v", dirs)
+	}
+}
+
+func TestAreScheduledWarnSkipOnPartialContextScanFailure(t *testing.T) {
+	// hq-7wvzp: partial scan failure now warn-and-skips; areScheduled must not
+	// mark every requested bead as scheduled from a skipped dir's silence.
 	townRoot := setupSchedulerScanFailureTown(t)
 	oldCWD, err := os.Getwd()
 	if err != nil {
@@ -114,12 +177,12 @@ func TestAreScheduledFailsClosedOnContextScanFailure(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chdir(oldCWD) })
 
 	got := areScheduled([]string{"gt-one", "gt-two"})
-	if !got["gt-one"] || !got["gt-two"] {
-		t.Fatalf("areScheduled on scan failure = %+v, want all requested IDs marked scheduled", got)
+	if len(got) != 0 {
+		t.Fatalf("areScheduled on partial scan failure = %+v, want none marked scheduled", got)
 	}
 }
 
-func TestRunSchedulerClearFailsOnContextScanFailure(t *testing.T) {
+func TestRunSchedulerClearSucceedsOnPartialContextScanFailure(t *testing.T) {
 	townRoot := setupSchedulerScanFailureTown(t)
 	oldCWD, err := os.Getwd()
 	if err != nil {
@@ -134,10 +197,7 @@ func TestRunSchedulerClearFailsOnContextScanFailure(t *testing.T) {
 	t.Cleanup(func() { schedulerClearBead = oldClearBead })
 
 	err = runSchedulerClear(nil, nil)
-	if err == nil {
-		t.Fatal("scheduler clear succeeded with incomplete context scan")
-	}
-	if !strings.Contains(err.Error(), "listing sling contexts") {
-		t.Fatalf("error = %q, want sling context scan failure", err.Error())
+	if err != nil {
+		t.Fatalf("scheduler clear should succeed with warn-and-skip partial scan, got: %v", err)
 	}
 }
