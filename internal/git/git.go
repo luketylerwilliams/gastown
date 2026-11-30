@@ -2786,6 +2786,17 @@ func (g *Git) branchPreservationStatus(localBranch, remote string, targets []str
 	var candidates []string
 	hasEvidence := len(nonEmptyUnique(targets)) > 0
 
+	// Freshen remote-tracking refs before comparison. Stale refs (e.g. from a
+	// polecat worktree that hasn't fetched since the last merge) cause false
+	// "work not preserved" verdicts: ls-remote gives the live remote SHA, but
+	// resolveComparisonRef / @{u} read local tracking refs that lag behind.
+	// A fetch is cheap (negligible over ls-remote) and ensures all subsequent
+	// local-ref comparisons are against current remote state. (aiso-iki)
+	if _, fetchErr := g.run("fetch", "--no-tags", remote); fetchErr != nil {
+		// Non-fatal: ls-remote already gives us live SHA for the exact branch;
+		// stale local refs may still be used for target comparison below.
+	}
+
 	if includeExactBranch && localBranch != "" && localBranch != "HEAD" {
 		if remoteSHA, err := g.PushRemoteBranchTip(remote, localBranch); err == nil && remoteSHA != "" {
 			hasEvidence = true
