@@ -27,7 +27,10 @@ var mqPRStatusCmd = &cobra.Command{
 
 The lookup prefers recorded PR URL/number metadata, then falls back to an
 unambiguous target-repo head lookup. Ambiguous branch matches fail closed so
-patrols do not misclassify fork-head or deleted-head PRs.`,
+patrols do not misclassify fork-head or deleted-head PRs.
+
+On non-GitHub forges (e.g. a Gitea origin) no GitHub remote can be resolved;
+the command reports NOT_FOUND so patrols can proceed with merge-queue cleanup.`,
 	Args: cobra.ExactArgs(2),
 	RunE: runMQPRStatus,
 }
@@ -88,7 +91,10 @@ func runMQPRStatus(_ *cobra.Command, args []string) error {
 		TargetRepo: mqPRStatusRepo,
 	})
 	if err != nil {
-		if errors.Is(err, git.ErrPullRequestNotFound) {
+		// ErrNoGitHubRemote (non-GitHub forge origin such as Gitea): there is no
+		// GitHub PR to report. Emit NOT_FOUND so refinery patrols can classify
+		// MERGED vs missing correctly instead of erroring every cycle.
+		if errors.Is(err, git.ErrPullRequestNotFound) || errors.Is(err, git.ErrNoGitHubRemote) {
 			return printMQPRStatus(mqPRStatusResult{Found: false})
 		}
 		return err

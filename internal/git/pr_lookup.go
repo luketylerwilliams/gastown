@@ -15,6 +15,12 @@ var (
 	ErrPullRequestNotFound = errors.New("pull request not found")
 	// ErrPullRequestAmbiguous means a branch lookup matched multiple PRs and must be disambiguated.
 	ErrPullRequestAmbiguous = errors.New("pull request lookup ambiguous")
+	// ErrNoGitHubRemote means no GitHub target repo could be resolved from the
+	// configured remotes (e.g. a Gitea or self-hosted forge origin). Branch-only
+	// lookups map this to ErrPullRequestNotFound so merge-queue guards fail open
+	// instead of treating every merge as "protected by an open PR" and skipping
+	// remote branch deletion forever (gas-fk4 guard on non-GitHub forges).
+	ErrNoGitHubRemote = errors.New("no GitHub remote configured for pull request lookup")
 )
 
 // PullRequestRef identifies a GitHub pull request. URL or Number is authoritative;
@@ -55,13 +61,8 @@ func (p *PullRequestInfo) Merged() bool {
 // LookupPullRequest resolves a PR using one authoritative path: recorded URL or
 // number first, otherwise an unambiguous target-repo head lookup.
 func (g *Git) LookupPullRequest(ref PullRequestRef) (*PullRequestInfo, error) {
-	targetRepo, err := g.pullRequestTargetRepo(ref.TargetRepo)
-	if err != nil {
-		return nil, err
-	}
-
 	if strings.TrimSpace(ref.URL) != "" {
-		pr, err := g.viewPullRequest(strings.TrimSpace(ref.URL), targetRepo)
+		pr, err := g.viewPullRequest(strings.TrimSpace(ref.URL), strings.TrimSpace(ref.TargetRepo))
 		if err != nil {
 			return nil, err
 		}
@@ -72,6 +73,10 @@ func (g *Git) LookupPullRequest(ref PullRequestRef) (*PullRequestInfo, error) {
 		return pr, nil
 	}
 	if ref.Number > 0 {
+		targetRepo, err := g.pullRequestTargetRepo(ref.TargetRepo)
+		if err != nil {
+			return nil, err
+		}
 		pr, err := g.viewPullRequest(strconv.Itoa(ref.Number), targetRepo)
 		if err != nil {
 			return nil, err
@@ -87,18 +92,31 @@ func (g *Git) LookupPullRequest(ref PullRequestRef) (*PullRequestInfo, error) {
 	if branch == "" {
 		return nil, fmt.Errorf("%w: no recorded PR URL/number or branch", ErrPullRequestNotFound)
 	}
+	targetRepo, err := g.pullRequestTargetRepo(ref.TargetRepo)
+	if err != nil {
+		// On non-GitHub forges (e.g. Gitea origins) there is no GitHub target
+		// repo to search; report "no PR" so merge-queue guards fail open and
+		// lease-based branch deletion proceeds instead of skipping forever.
+		if errors.Is(err, ErrNoGitHubRemote) {
+			return nil, fmt.Errorf("%w: %v", ErrPullRequestNotFound, err)
+		}
+		return nil, err
+	}
 	if strings.TrimSpace(ref.HeadOwner) != "" {
 		return g.lookupPullRequestByQualifiedHead(targetRepo, strings.TrimSpace(ref.HeadOwner), branch, strings.TrimSpace(ref.HeadSHA))
 	}
 	return g.lookupPullRequestByHead(targetRepo, branch, strings.TrimSpace(ref.HeadSHA))
 }
 
-// HasOpenPullRequest checks whether the ref resolves to an open PR. Errors and
-// ambiguity are treated as protected so callers do not delete a branch blindly.
+// HasOpenPullRequest checks whether the ref resolves to an open PR. Lookup
+// errors and ambiguity are treated as protected so callers do not delete a
+// branch blindly — except when no GitHub remote exists at all (ErrNoGitHubRemote):
+// on non-GitHub forges (e.g. Gitea origins) there is no GitHub PR to protect,
+// so the guard fails open and lease-based branch deletion proceeds.
 func (g *Git) HasOpenPullRequest(ref PullRequestRef) bool {
 	pr, err := g.LookupPullRequest(ref)
 	if err != nil {
-		return !errors.Is(err, ErrPullRequestNotFound)
+		return !errors.Is(err, ErrPullRequestNotFound) && !errors.Is(err, ErrNoGitHubRemote)
 	}
 	return pr.Open()
 }
@@ -123,11 +141,14 @@ func (g *Git) pullRequestTargetRepo(explicit string) (string, error) {
 	return repo, nil
 }
 
+// githubRepoFromRemoteURL extracts owner/repo from a GitHub git remote URL.
+// It returns ErrNoGitHubRemote when the URL does not point at github.com so
+// callers can distinguish "no GitHub forge here" from genuine lookup failures.
 func githubRepoFromRemoteURL(raw string) (string, error) {
 	normalized := normalizeGitRemoteURL(raw)
 	path, ok := strings.CutPrefix(normalized, "github.com/")
 	if !ok {
-		return "", fmt.Errorf("remote is not a GitHub repo: %q", strings.TrimSpace(raw))
+		return "", fmt.Errorf("%w: %q", ErrNoGitHubRemote, strings.TrimSpace(raw))
 	}
 	parts := strings.Split(path, "/")
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {

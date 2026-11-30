@@ -191,6 +191,115 @@ exit 1
 	}
 }
 
+// addGiteaRemotes wires an origin shaped like a self-hosted Gitea forge
+// (non-github.com host, credentials, port) and no upstream remote.
+func addGiteaRemotes(t *testing.T, g *Git) {
+	t.Helper()
+	if _, err := g.AddRemote("origin", "http://user:token@gite.example.ts.net:3000/luke/repo.git"); err != nil && !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("AddRemote origin: %v", err)
+	}
+}
+
+func TestHasOpenPullRequestNonGitHubRemoteFailsOpen(t *testing.T) {
+	installFakeGH(t, `#!/bin/sh
+printf 'unexpected gh args: %s\n' "$*" >&2
+exit 1
+`)
+	tests := []struct {
+		name string
+		ref  PullRequestRef
+	}{
+		{name: "branch-only lookup", ref: PullRequestRef{Branch: "polecat/test/merged"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := initTestRepo(t)
+			g := NewGit(dir)
+			addGiteaRemotes(t, g)
+			if g.HasOpenPullRequest(tt.ref) {
+				t.Fatal("HasOpenPullRequest must fail open on a non-GitHub remote so merged branch cleanup proceeds (gas-fk4 guard on Gitea)")
+			}
+			if g.HasOpenPR("polecat/test/merged") {
+				t.Fatal("HasOpenPR must fail open on a non-GitHub remote")
+			}
+		})
+	}
+}
+
+func TestLookupPullRequestNonGitHubRemoteReportsNotFound(t *testing.T) {
+	installFakeGH(t, `#!/bin/sh
+printf 'unexpected gh args: %s\n' "$*" >&2
+exit 1
+`)
+	dir := initTestRepo(t)
+	g := NewGit(dir)
+	addGiteaRemotes(t, g)
+
+	_, err := g.LookupPullRequest(PullRequestRef{Branch: "polecat/test/merged"})
+	if !errors.Is(err, ErrPullRequestNotFound) {
+		t.Fatalf("LookupPullRequest err = %v, want ErrPullRequestNotFound on non-GitHub remote", err)
+	}
+	number, err := g.FindPRNumberForRef(PullRequestRef{Branch: "polecat/test/merged"})
+	if err != nil || number != 0 {
+		t.Fatalf("FindPRNumberForRef = %d, %v; want 0, nil on non-GitHub remote", number, err)
+	}
+}
+
+func TestLookupPullRequestExplicitTargetRepoSkipsRemoteResolution(t *testing.T) {
+	installFakeGH(t, `#!/bin/sh
+if [ "$1" = "pr" ] && [ "$2" = "list" ] && [ "$4" = "self-hosted.example/luke/repo" ]; then
+  printf '%s\n' '[{"number":5,"url":"https://self-hosted.example/luke/repo/pull/5","state":"OPEN","mergedAt":"","headRefName":"feat/x","headRefOid":"abc123","headRepository":{"nameWithOwner":"luke/repo"},"headRepositoryOwner":{"login":"luke"},"baseRepository":{"nameWithOwner":"self-hosted.example/luke/repo"}}]'
+  exit 0
+fi
+printf 'unexpected gh args: %s\n' "$*" >&2
+exit 1
+`)
+	dir := initTestRepo(t)
+	g := NewGit(dir)
+	addGiteaRemotes(t, g)
+
+	// An explicit TargetRepo must be honored even when no remote is GitHub:
+	// remote-independent recorded/explicit identities are not gated on the
+	// forge check; the lookup still runs against the caller's host.
+	pr, err := g.LookupPullRequest(PullRequestRef{Branch: "feat/x", TargetRepo: "self-hosted.example/luke/repo"})
+	if err != nil {
+		t.Fatalf("LookupPullRequest with explicit TargetRepo: %v", err)
+	}
+	if pr == nil || pr.Number != 5 || !pr.Open() {
+		t.Fatalf("unexpected PR: %+v", pr)
+	}
+}
+
+func TestLookupPullRequestRecordedURLResolvesOnNonGitHubRemote(t *testing.T) {
+	installFakeGH(t, `#!/bin/sh
+case "$*" in
+  *baseRepository*) printf 'unsupported field requested: %s\n' "$*" >&2; exit 2 ;;
+esac
+if [ "$1" = "pr" ] && [ "$2" = "view" ] && [ "$3" = "https://github.com/upstream/repo/pull/42" ]; then
+  printf '%s\n' '{"number":42,"url":"https://github.com/upstream/repo/pull/42","state":"OPEN","mergedAt":"","headRefName":"feat/x","headRefOid":"abc123","headRepository":{"nameWithOwner":"upstream/repo"},"headRepositoryOwner":{"login":"upstream"},"baseRepository":{"nameWithOwner":"upstream/repo"}}'
+  exit 0
+fi
+printf 'unexpected gh args: %s\n' "$*" >&2
+exit 1
+`)
+	dir := initTestRepo(t)
+	g := NewGit(dir)
+	addGiteaRemotes(t, g)
+
+	// A recorded GitHub PR identity still resolves even when origin is Gitea:
+	// the recorded-url path is authoritative and remote-independent.
+	pr, err := g.LookupPullRequest(PullRequestRef{URL: "https://github.com/upstream/repo/pull/42", Branch: "feat/x"})
+	if err != nil {
+		t.Fatalf("LookupPullRequest: %v", err)
+	}
+	if !pr.Open() || pr.Number != 42 {
+		t.Fatalf("unexpected PR: %+v", pr)
+	}
+	if !g.HasOpenPullRequest(PullRequestRef{URL: "https://github.com/upstream/repo/pull/42", Branch: "feat/x"}) {
+		t.Fatal("HasOpenPullRequest must still protect branches with a recorded open GitHub PR")
+	}
+}
+
 func installFakeGH(t *testing.T, script string) string {
 	t.Helper()
 	dir := t.TempDir()
