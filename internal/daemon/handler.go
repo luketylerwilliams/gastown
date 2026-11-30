@@ -102,8 +102,12 @@ func (d *Daemon) cleanupStuckDogs(mgr *dog.Manager, sm *dog.SessionManager) {
 		}
 
 		if !running {
-			d.logger.Printf("Handler: dog %s is working but session is dead, clearing work", dg.Name)
+			d.logger.Printf("Handler: dog %s is working but session is dead, clearing work and respawning", dg.Name)
 			d.clearDogWorkIfMatches(mgr, dg, "dead session")
+			// hq-56id6 fix: respawn the dog after clearing work so it picks up
+			// any re-dispatched work. The agent respawn path works; dogs were
+			// missing this step.
+			d.spawnDog(mgr, sm, dg.Name)
 			continue
 		}
 
@@ -112,12 +116,14 @@ func (d *Daemon) cleanupStuckDogs(mgr *dog.Manager, sm *dog.SessionManager) {
 			continue
 		}
 
-		d.logger.Printf("Handler: dog %s (%s) is working but agent is dead, killing session and clearing work", dg.Name, sessionID)
+		d.logger.Printf("Handler: dog %s (%s) is working but agent is dead, killing session, clearing work, and respawning", dg.Name, sessionID)
 		if err := t.KillSessionWithProcesses(sessionID); err != nil {
 			d.logger.Printf("Handler: failed to kill agent-dead session for dog %s (%s): %v", dg.Name, sessionID, err)
 			continue
 		}
 		d.clearDogWorkIfMatches(mgr, dg, "dead agent")
+		// hq-56id6 fix: respawn the dog after clearing work.
+		d.spawnDog(mgr, sm, dg.Name)
 	}
 }
 
@@ -129,6 +135,18 @@ func (d *Daemon) clearDogWorkIfMatches(mgr *dog.Manager, dg *dog.Dog, reason str
 	}
 	if !cleared {
 		d.logger.Printf("Handler: skipped clearing dog %s (%s): work assignment changed", dg.Name, reason)
+	}
+}
+
+// spawnDog respawns a dead dog session so it can pick up re-dispatched work.
+// hq-56id6: the dead-session handler cleared work but never respawned the dog,
+// leaving alpha+bravo down for 9h+ with wisp_reaper dispatches accumulating.
+func (d *Daemon) spawnDog(mgr *dog.Manager, sm *dog.SessionManager, dogName string) {
+	opts := dog.SessionStartOptions{}
+	if _, err := sm.EnsureRunning(dogName, opts); err != nil {
+		d.logger.Printf("Handler: failed to respawn dog %s: %v", dogName, err)
+	} else {
+		d.logger.Printf("Handler: dog %s respawned successfully", dogName)
 	}
 }
 

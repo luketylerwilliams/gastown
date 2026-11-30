@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -562,6 +563,14 @@ func (d *Daemon) Run() (err error) {
 	if err := d.checkAllRigsDolt(); err != nil {
 		return err
 	}
+
+	// Ensure Dolt is accepting connections BEFORE any beads/metadata operation.
+	// Without this, openBeadsStores() and EnsureAllMetadata() race against Dolt
+	// startup: the hq store's circuit breaker trips during the boot window and
+	// never closes within the daemon lifetime (hq-vac2r), and EnsureAllMetadata
+	// can write a default dolt_database value when Dolt is unreachable
+	// (hq-b0mf7). A bounded wait here closes both races at the source.
+	d.waitForDoltReady(30 * time.Second)
 
 	// Repair metadata.json for all rigs on startup.
 	// This ensures all rigs have proper Dolt server configuration.
@@ -1121,6 +1130,37 @@ func (d *Daemon) rotateOversizedLogs() {
 	for _, err := range result.Errors {
 		d.logger.Printf("log_rotation: error: %v", err)
 	}
+}
+
+// waitForDoltReady blocks until the Dolt server accepts TCP connections or the
+// timeout expires. Used at daemon startup before any beads/metadata operation
+// that depends on Dolt being reachable (hq-vac2r, hq-b0mf7). If Dolt management
+// is disabled or external, this is a no-op — those configurations manage their
+// own readiness.
+func (d *Daemon) waitForDoltReady(timeout time.Duration) {
+	if d.doltServer == nil || !d.doltServer.IsEnabled() {
+		return // Dolt not managed by daemon; assume it's available
+	}
+	if d.doltServer.IsExternal() {
+		d.logger.Printf("Dolt server is externally managed; skipping startup wait")
+		return
+	}
+
+	host := d.doltServer.config.Host
+	port := d.doltServer.config.Port
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		if err == nil {
+			conn.Close()
+			d.logger.Printf("Dolt server ready at %s after startup wait", addr)
+			return
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	d.logger.Printf("Warning: Dolt server not accepting connections at %s after %v — continuing anyway (lazy retry will handle it)", addr, timeout)
 }
 
 // ensureDoltServerRunning ensures the Dolt SQL server is running if configured.
