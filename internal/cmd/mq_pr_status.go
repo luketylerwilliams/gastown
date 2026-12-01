@@ -18,6 +18,7 @@ var (
 	mqPRStatusPRNumber  int
 	mqPRStatusHeadOwner string
 	mqPRStatusRepo      string
+	mqPRStatusForge     string
 )
 
 var mqPRStatusCmd = &cobra.Command{
@@ -38,6 +39,7 @@ func init() {
 	mqPRStatusCmd.Flags().IntVar(&mqPRStatusPRNumber, "pr-number", 0, "Recorded GitHub PR number")
 	mqPRStatusCmd.Flags().StringVar(&mqPRStatusHeadOwner, "head-owner", "", "GitHub owner for qualified head fallback")
 	mqPRStatusCmd.Flags().StringVar(&mqPRStatusRepo, "repo", "", "Target GitHub repo owner/name (defaults to upstream or origin)")
+	mqPRStatusCmd.Flags().StringVar(&mqPRStatusForge, "forge", "", "VCS forge for PR lookup: github (default), gitea (Gitea/Gogs origin; auth via GITEA_TOKEN)")
 	mqCmd.AddCommand(mqPRStatusCmd)
 }
 
@@ -79,14 +81,29 @@ func runMQPRStatus(_ *cobra.Command, args []string) error {
 		}
 	}
 
-	pr, err := rigGit.LookupPullRequest(git.PullRequestRef{
-		URL:        prURL,
-		Number:     prNumber,
-		Branch:     mr.Branch,
-		HeadOwner:  mqPRStatusHeadOwner,
-		HeadSHA:    mr.CommitSHA,
-		TargetRepo: mqPRStatusRepo,
-	})
+	var pr *git.PullRequestInfo
+	switch strings.ToLower(mqPRStatusForge) {
+	case "", "github":
+		pr, err = rigGit.LookupPullRequest(git.PullRequestRef{
+			URL:        prURL,
+			Number:     prNumber,
+			Branch:     mr.Branch,
+			HeadOwner:  mqPRStatusHeadOwner,
+			HeadSHA:    mr.CommitSHA,
+			TargetRepo: mqPRStatusRepo,
+		})
+	case "gitea":
+		// Gitea/Gogs origin: resolve via the Gitea REST API instead of gh.
+		// Recorded GitHub PR URLs/numbers are meaningless here; only the
+		// branch head lookup applies (hq-aiso-79f).
+		originURL, originErr := rigGit.RemoteURL("origin")
+		if originErr != nil {
+			return fmt.Errorf("resolve origin remote for gitea lookup: %w", originErr)
+		}
+		pr, err = rigGit.LookupGiteaPullRequest(originURL, mr.Branch, mr.CommitSHA)
+	default:
+		return fmt.Errorf("unknown --forge %q (supported: github, gitea)", mqPRStatusForge)
+	}
 	if err != nil {
 		if errors.Is(err, git.ErrPullRequestNotFound) {
 			return printMQPRStatus(mqPRStatusResult{Found: false})
