@@ -56,6 +56,14 @@ func (g *fakeMQPostMergeGit) HasOpenPullRequest(git.PullRequestRef) bool {
 	return g.openPR
 }
 
+func (g *fakeMQPostMergeGit) RemoteURL(string) (string, error) {
+	return "http://gitea.test/luke/repo.git", nil
+}
+
+func (g *fakeMQPostMergeGit) HasOpenGiteaPullRequest(_, _, _ string) bool {
+	return false
+}
+
 func (g *fakeMQPostMergeGit) PushRemoteBranchTip(_, _ string) (string, error) {
 	return g.remoteTip, g.tipErr
 }

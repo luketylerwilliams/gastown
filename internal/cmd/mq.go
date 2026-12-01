@@ -198,6 +198,8 @@ type mqPostMergeGit interface {
 	VerifyPushedCommitReachableFromPushTarget(remote, branch, commit string) error
 	PushRemoteBranchTip(remote, branch string) (string, error)
 	HasOpenPullRequest(ref git.PullRequestRef) bool
+	RemoteURL(remote string) (string, error)
+	HasOpenGiteaPullRequest(remoteURL, branch, headSHA string) bool
 	Rev(ref string) (string, error)
 	DeleteRemoteBranchIfAt(remote, branch, expectedHash string) error
 	DeleteBranch(branch string, force bool) error
@@ -646,7 +648,7 @@ func cleanupMQPostMergeBranch(rigPath string, rigGit mqPostMergeGit, mr *refiner
 
 	// Deleting a branch with an open PR causes GitHub to auto-close the PR as
 	// "closed" (not "merged"), destroying the PR audit trail. (gas-fk4)
-	if rigGit.HasOpenPullRequest(git.PullRequestRef{URL: mr.PRURL, Number: mr.PRNumber, Branch: cleanup.Branch, HeadSHA: expectedHead}) {
+	if mqBranchProtectedByOpenPR(rigPath, rigGit, mr.PRURL, mr.PRNumber, cleanup.Branch, expectedHead) {
 		cleanup.OpenPR = true
 	} else {
 		remoteTip, err := rigGit.PushRemoteBranchTip("origin", cleanup.Branch)
@@ -683,4 +685,31 @@ func mqDeleteMergedBranchesEnabled(rigPath string) bool {
 		return true
 	}
 	return settings.MergeQueue.IsDeleteMergedBranchesEnabled()
+}
+
+// mqVCSProvider returns the rig's configured VCS provider ("" = github default).
+func mqVCSProvider(rigPath string) string {
+	settingsPath := filepath.Join(rigPath, "settings", "config.json")
+	settings, err := config.LoadRigSettings(settingsPath)
+	if err != nil || settings.MergeQueue == nil {
+		return ""
+	}
+	return strings.TrimSpace(settings.MergeQueue.VCSProvider)
+}
+
+// mqBranchProtectedByOpenPR is the forge-aware gas-fk4 guard for gt mq post-merge:
+// it reports whether the branch must not be deleted from the remote because a PR
+// on it is still open. On Gitea origins (vcs_provider=gitea) the gh-based lookup
+// fails closed with "remote is not a GitHub repo" and would protect every branch
+// forever (aiso-79f), so it routes through the Gitea REST API instead. Merged or
+// absent PRs do not protect; lookup errors do (fail-closed).
+func mqBranchProtectedByOpenPR(rigPath string, rigGit mqPostMergeGit, prURL string, prNumber int, branch, headSHA string) bool {
+	if strings.EqualFold(mqVCSProvider(rigPath), "gitea") {
+		originURL, err := rigGit.RemoteURL("origin")
+		if err != nil {
+			return true
+		}
+		return rigGit.HasOpenGiteaPullRequest(originURL, branch, headSHA)
+	}
+	return rigGit.HasOpenPullRequest(git.PullRequestRef{URL: prURL, Number: prNumber, Branch: branch, HeadSHA: headSHA})
 }

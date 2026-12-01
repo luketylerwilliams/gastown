@@ -166,7 +166,8 @@ type MergeQueueConfig struct {
 	MergeStrategy string `json:"merge_strategy,omitempty"`
 
 	// VCSProvider selects the VCS platform for PR operations when
-	// MergeStrategy="pr". Valid values: "github" (default), "bitbucket".
+	// MergeStrategy="pr". Valid values: "github" (default), "bitbucket",
+	// "gitea" (Gitea/Gogs origins; auth via GITEA_TOKEN).
 	VCSProvider string `json:"vcs_provider,omitempty"`
 
 	// RequireReview controls whether the refinery requires at least one approving
@@ -468,8 +469,14 @@ func (e *Engineer) initPRProvider() error {
 			return err
 		}
 		e.prProvider = p
+	case "gitea":
+		p, err := newGiteaPRProvider(e.git)
+		if err != nil {
+			return err
+		}
+		e.prProvider = p
 	default:
-		return fmt.Errorf("unknown vcs_provider %q (supported: github, bitbucket)", e.config.VCSProvider)
+		return fmt.Errorf("unknown vcs_provider %q (supported: github, bitbucket, gitea)", e.config.VCSProvider)
 	}
 	return nil
 }
@@ -1411,7 +1418,7 @@ func (e *Engineer) HandleMRInfoSuccess(mr *MRInfo, result ProcessResult) bool {
 		expectedHead := strings.TrimSpace(mr.CommitSHA)
 		remoteDeleteSafe := true
 		if isPolecat {
-			if e.git.HasOpenPullRequest(git.PullRequestRef{URL: mr.PRURL, Number: mr.PRNumber, Branch: mr.Branch, HeadSHA: expectedHead}) {
+			if e.branchProtectedByOpenPR(mr.Branch, mr.PRURL, mr.PRNumber, expectedHead) {
 				_, _ = fmt.Fprintf(e.output, "[Engineer] Skipping remote branch delete for %s: open PR exists (gas-fk4)\n", mr.Branch)
 			} else if err := e.git.DeleteRemoteBranchIfAt("origin", mr.Branch, expectedHead); err != nil {
 				_, _ = fmt.Fprintf(e.output, "[Engineer] Warning: failed to delete remote branch %s: %v\n", mr.Branch, err)
@@ -1496,6 +1503,24 @@ func (e *Engineer) submittedBranchHead(mr *MRInfo) (string, error) {
 		return "", fmt.Errorf("source branch %s changed from submitted head %s to %s", branch, shortSHA(commit), shortSHA(localHead))
 	}
 	return commit, nil
+}
+
+// branchProtectedByOpenPR is the forge-aware gas-fk4 guard: it reports whether
+// the source branch must not be deleted from the remote because a PR on it is
+// still open. On GitHub origins this is the gh-based HasOpenPullRequest lookup;
+// on Gitea/Gogs origins (vcs_provider=gitea) it routes through the Gitea REST
+// API, since the gh path fails closed with "remote is not a GitHub repo" and
+// would protect every branch forever (aiso-79f). Merged or absent PRs do not
+// protect; lookup errors do (fail-closed).
+func (e *Engineer) branchProtectedByOpenPR(branch, prURL string, prNumber int, headSHA string) bool {
+	if strings.EqualFold(strings.TrimSpace(e.config.VCSProvider), "gitea") {
+		originURL, err := e.git.RemoteURL("origin")
+		if err != nil {
+			return true
+		}
+		return e.git.HasOpenGiteaPullRequest(originURL, branch, headSHA)
+	}
+	return e.git.HasOpenPullRequest(git.PullRequestRef{URL: prURL, Number: prNumber, Branch: branch, HeadSHA: headSHA})
 }
 
 func (e *Engineer) deleteLocalBranchIfAt(branch, expectedHead string) error {
