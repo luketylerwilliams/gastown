@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -119,6 +120,45 @@ func TestGetGitStateTreatsPushedSourceBranchAsClean(t *testing.T) {
 	if state.UnpushedCommits != 0 {
 		t.Fatalf("UnpushedCommits = %d, want 0", state.UnpushedCommits)
 	}
+}
+
+func TestResidueGitStateOK(t *testing.T) {
+	dir := t.TempDir()
+
+	t.Run("nil error is never residue", func(t *testing.T) {
+		if residueGitStateOK(filepath.Join(dir, "anything"), nil) {
+			t.Fatal("residueGitStateOK(nil err) = true, want false")
+		}
+	})
+
+	t.Run("missing path with git error is not residue", func(t *testing.T) {
+		if residueGitStateOK(filepath.Join(dir, "missing"), errors.New("git failed")) {
+			t.Fatal("residueGitStateOK(missing) = true, want false (fail closed)")
+		}
+	})
+
+	t.Run("empty tree with git error is residue", func(t *testing.T) {
+		path := filepath.Join(dir, "shiny", "apps", "agent-orchestrator", "policies")
+		if err := os.MkdirAll(path, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if !residueGitStateOK(path, errors.New("not a git repository")) {
+			t.Fatal("residueGitStateOK(empty tree) = false, want true")
+		}
+	})
+
+	t.Run("tree with file and git error is not residue", func(t *testing.T) {
+		path := filepath.Join(dir, "dirty")
+		if err := os.MkdirAll(path, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(path, "work.txt"), []byte("wip"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if residueGitStateOK(path, errors.New("not a git repository")) {
+			t.Fatal("residueGitStateOK(tree with file) = true, want false (fail closed)")
+		}
+	})
 }
 
 func TestGetGitStateIgnoresOpenCodeRuntimeArtifacts(t *testing.T) {

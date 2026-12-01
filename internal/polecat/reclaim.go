@@ -12,10 +12,23 @@ func brokenIdleReclaimDispositionBlocker(d WorkstateDisposition) string {
 	if d.Reason != "git-check-failed" {
 		return fmt.Sprintf("workstate=%s reason=%s", d.Verdict, d.Reason)
 	}
-	if len(d.Blockers) != 1 || d.Blockers[0] != "git_state=unknown" {
+	if !isGitUnknownOnlyBlocker(d.Blockers) {
 		return fmt.Sprintf("workstate blockers=%s", strings.Join(d.Blockers, ","))
 	}
 	return ""
+}
+
+// isGitUnknownOnlyBlocker reports whether the sole blocker is a git-state
+// unknown of any shape. The plain "git_state=unknown" form comes from paths
+// that do not record the worktree path; recovery paths embed the path and the
+// original error ("git_state=unknown path=<path>: <err>"), which must be
+// accepted too or residue-only worktrees can never be reclaimed (aiso-dug).
+func isGitUnknownOnlyBlocker(blockers []string) bool {
+	if len(blockers) != 1 {
+		return false
+	}
+	b := blockers[0]
+	return b == "git_state=unknown" || strings.HasPrefix(b, "git_state=unknown ")
 }
 
 func brokenIdleReclaimAgentBlocker(fields *beads.AgentFields) string {

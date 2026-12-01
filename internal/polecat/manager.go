@@ -1233,15 +1233,18 @@ func (m *Manager) removeWithOptionsLocked(name string, force, nuclear, selfNuke 
 	// nuking a stalled polecat (e.g., after disk space recovery) permanently loses
 	// any commits on the branch. The push is non-blocking: failures are warnings,
 	// not errors, so nuke still proceeds. See: disk-space-resilience.
-	polecatGit := git.NewGit(clonePath)
-	if branch, brErr := polecatGit.CurrentBranch(); brErr == nil && branch != "" {
-		pushed, unpushedCount, checkErr := polecatGit.BranchPushedToRemote(branch, "origin")
-		if checkErr == nil && !pushed && unpushedCount > 0 {
-			if pushErr := polecatGit.Push("origin", branch, false); pushErr != nil {
-				style.PrintWarning("could not push branch %s before removal (%d unpushed commit(s)): %v",
-					branch, unpushedCount, pushErr)
-				style.PrintWarning("WORK AT RISK: branch %s has %d unpushed commit(s) in worktree %s",
-					branch, unpushedCount, clonePath)
+	// An empty residue tree holds no commits, so skip the push entirely.
+	if ClassifyWorktreeResidue(clonePath) != ResidueEmptyTree {
+		polecatGit := git.NewGit(clonePath)
+		if branch, brErr := polecatGit.CurrentBranch(); brErr == nil && branch != "" {
+			pushed, unpushedCount, checkErr := polecatGit.BranchPushedToRemote(branch, "origin")
+			if checkErr == nil && !pushed && unpushedCount > 0 {
+				if pushErr := polecatGit.Push("origin", branch, false); pushErr != nil {
+					style.PrintWarning("could not push branch %s before removal (%d unpushed commit(s)): %v",
+						branch, unpushedCount, pushErr)
+					style.PrintWarning("WORK AT RISK: branch %s has %d unpushed commit(s) in worktree %s",
+						branch, unpushedCount, clonePath)
+				}
 			}
 		}
 	}
@@ -1295,6 +1298,18 @@ func (m *Manager) removeWithOptionsLocked(name string, force, nuclear, selfNuke 
 	if err := verifyRemovalComplete(polecatDir, clonePath); err != nil {
 		// Log warning but don't fail - the polecat is effectively "removed" from Gas Town's perspective
 		style.PrintWarning("incomplete removal for %s: %v", name, err)
+		// If the only thing left is a provably empty residue tree (zero files,
+		// e.g. root-owned directories that unlinkat cannot touch), there is no
+		// work at risk and the agent bead must not stay stuck in a dirty
+		// cleanup_status. Reconcile it to clean so check-recovery can report
+		// SAFE_TO_NUKE instead of NEEDS_RECOVERY forever (aiso-dug).
+		if ClassifyWorktreeResidue(clonePath) == ResidueEmptyTree && ClassifyWorktreeResidue(polecatDir) == ResidueEmptyTree {
+			if updErr := m.agentBeads().UpdateAgentCleanupStatus(agentID, string(CleanupClean)); updErr != nil {
+				style.PrintWarning("could not reconcile cleanup_status after incomplete removal of %s: %v", name, updErr)
+			} else {
+				style.PrintWarning("leftover empty residue tree for %s reconciled to cleanup_status=clean (operator sudo rm needed to delete the dirs)", name)
+			}
+		}
 	}
 
 	// Release name back to pool if it's a pooled name (non-fatal: state file update)
@@ -2345,6 +2360,41 @@ func (m *Manager) workstateInputForPolecat(name string, state State, issue strin
 		}
 	}
 	clonePath := m.clonePath(name)
+	// A provably empty residue tree (zero files left by an interrupted removal)
+	// cannot hold uncommitted work, stashes, or commits. Treat it as a clean
+	// git state instead of failing closed on every git query error (aiso-dug).
+	residue := ClassifyWorktreeResidue(clonePath)
+	if residue == ResidueEmptyTree {
+		gitSafe := true
+		if input.CleanupStatus == CleanupUnknown || input.CleanupStatus == "" {
+			input.CleanupStatus = CleanupClean
+		}
+		activeMRSafe := true
+		sourceTerminal := sourceHint != "" && m.assignedBeadTerminal(sourceHint)
+		if activeMR != "" {
+			assessment := AssessActiveMR(m.agentBeads(), ActiveMRInput{ActiveMR: activeMR, SourceIssueHint: sourceHint, RequireGitSafe: true, GitSafe: gitSafe})
+			if assessment.Pending {
+				input.ActiveMRBlocker = assessment.Reason
+			}
+			activeMRSafe = !assessment.Pending
+			if assessment.SourceTerminal {
+				sourceTerminal = true
+			}
+		}
+		workIssue := issue
+		if workIssue == "" {
+			workIssue = sourceHint
+		}
+		input.MQCheckRequired = false // residue holds no branch, so there is nothing to submit
+		input.HasSubmittableWork = false
+		input.AssignedBeadTerminal = m.assignedBeadTerminal(workIssue)
+		workTerminal := input.AssignedBeadTerminal || sourceTerminal || hookTerminal
+		if CanIgnoreStaleCleanupStatus(input.CleanupStatus, workTerminal, hookSafe, activeMRSafe, gitSafe) {
+			input.IgnoreCleanupStatus = true
+		}
+		input.MQNotRequired = m.mqNotRequiredSource(workIssue)
+		return input
+	}
 	g := git.NewGit(clonePath)
 	branch, branchErr := g.CurrentBranch()
 	if branchErr != nil {

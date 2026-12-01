@@ -586,6 +586,72 @@ func TestRecoveryGitStateBlocker(t *testing.T) {
 	}
 }
 
+func TestApplyGitStateToWorkstateInputResidue(t *testing.T) {
+	dir := t.TempDir()
+
+	t.Run("empty residue tree with git error stays clean", func(t *testing.T) {
+		path := filepath.Join(dir, "shiny", "apps", "agent-orchestrator", "policies")
+		if err := os.MkdirAll(path, 0755); err != nil {
+			t.Fatal(err)
+		}
+		input := polecat.WorkstateInput{CleanupStatus: polecat.CleanupUnknown}
+		applyGitStateToWorkstateInput(&input, path, nil, errors.New("git status: not a git repository"))
+		if input.GitCheckFailed {
+			t.Fatalf("residue-only path must not set GitCheckFailed, got reason %q", input.GitCheckFailedReason)
+		}
+	})
+
+	t.Run("tree with file and git error fails closed", func(t *testing.T) {
+		path := filepath.Join(dir, "dirty")
+		if err := os.MkdirAll(path, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(path, "work.txt"), []byte("wip"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		input := polecat.WorkstateInput{}
+		applyGitStateToWorkstateInput(&input, path, nil, errors.New("git status: not a git repository"))
+		if !input.GitCheckFailed || !strings.Contains(input.GitCheckFailedReason, "git_state=unknown") {
+			t.Fatalf("path with content must fail closed: failed=%v reason=%q", input.GitCheckFailed, input.GitCheckFailedReason)
+		}
+	})
+
+	t.Run("missing path with git error fails closed", func(t *testing.T) {
+		input := polecat.WorkstateInput{}
+		applyGitStateToWorkstateInput(&input, filepath.Join(dir, "gone"), nil, errors.New("git status: no such file"))
+		if !input.GitCheckFailed {
+			t.Fatal("missing path must fail closed")
+		}
+	})
+}
+
+func TestHasSubmittableWorkForRecoveryResidue(t *testing.T) {
+	dir := t.TempDir()
+
+	t.Run("empty residue tree has no submittable work", func(t *testing.T) {
+		path := filepath.Join(dir, "shiny", "apps", "agent-orchestrator", "policies")
+		if err := os.MkdirAll(path, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if hasSubmittableWorkForRecovery(path, nil, nil, errors.New("not a git repository")) {
+			t.Fatal("empty residue tree must not report submittable work")
+		}
+	})
+
+	t.Run("non-residue git error still reports submittable work", func(t *testing.T) {
+		path := filepath.Join(dir, "dirty")
+		if err := os.MkdirAll(path, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(path, "work.txt"), []byte("wip"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if !hasSubmittableWorkForRecovery(path, nil, nil, errors.New("dolt locked")) {
+			t.Fatal("unverifiable git state with content must keep failing closed")
+		}
+	})
+}
+
 func TestRecoveryActionsForBlockers(t *testing.T) {
 	actions := recoveryActionsForBlockers([]string{"git_state=has_stash stash_count=1"})
 	if len(actions) != 1 || !strings.Contains(actions[0], "preserve branch-owned stash") {

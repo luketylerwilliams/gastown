@@ -19,14 +19,29 @@ func TestBrokenIdleReclaimDispositionBlocker(t *testing.T) {
 			want: "",
 		},
 		{
+			name: "path-qualified git unknown from recovery path passes",
+			d:    WorkstateDisposition{Verdict: WorkstateVerdictNeedsRecovery, Reason: "git-check-failed", Blockers: []string{"git_state=unknown path=/gt/rig/polecats/shiny/rig: git status: not a git repository"}},
+			want: "",
+		},
+		{
 			name: "wrong reason blocks",
 			d:    WorkstateDisposition{Verdict: WorkstateVerdictNeedsRecovery, Reason: "cleanup-unknown", Blockers: []string{"cleanup_status=<missing>"}},
+			want: "workstate=NEEDS_RECOVERY reason=cleanup-unknown",
+		},
+		{
+			name: "wrong reason with git unknown blocker blocks",
+			d:    WorkstateDisposition{Verdict: WorkstateVerdictNeedsRecovery, Reason: "cleanup-unknown", Blockers: []string{"git_state=unknown"}},
 			want: "workstate=NEEDS_RECOVERY reason=cleanup-unknown",
 		},
 		{
 			name: "extra blocker blocks",
 			d:    WorkstateDisposition{Verdict: WorkstateVerdictNeedsRecovery, Reason: "git-check-failed", Blockers: []string{"cleanup_status=<missing>", "git_state=unknown"}},
 			want: "workstate blockers=cleanup_status=<missing>,git_state=unknown",
+		},
+		{
+			name: "other git state blocker blocks",
+			d:    WorkstateDisposition{Verdict: WorkstateVerdictNeedsRecovery, Reason: "git-check-failed", Blockers: []string{"git_state=has_unpushed unpushed_commits=1"}},
+			want: "workstate blockers=git_state=has_unpushed unpushed_commits=1",
 		},
 		{
 			name: "missing blocker blocks",

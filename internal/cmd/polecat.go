@@ -960,6 +960,20 @@ func runPolecatGitState(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
+// residueGitStateOK reports whether a failed git-state check should be treated
+// as clean because the worktree path is provably residue: a directory tree
+// containing zero files, left behind by an interrupted removal. A failed nuke
+// of a root-owned tree leaves exactly this shape, and git can never answer
+// questions about it, so recovery must not fail closed on it forever.
+// Any path with content, or one that cannot be fully read, keeps the original
+// fail-closed behavior.
+func residueGitStateOK(worktreePath string, gitErr error) bool {
+	if gitErr == nil {
+		return false
+	}
+	return polecat.ClassifyWorktreeResidue(worktreePath) == polecat.ResidueEmptyTree
+}
+
 // getGitState checks the git state of a worktree.
 func getGitState(worktreePath string) (*GitState, error) {
 	return getGitStateWithTargets(worktreePath, nil)
@@ -1078,10 +1092,14 @@ func runPolecatCheckRecovery(cmd *cobra.Command, args []string) error {
 	if err != nil || fields == nil {
 		// No agent bead or no cleanup_status - fall back to git check.
 		loadGitState()
-		if gitErr != nil {
+		if gitErr != nil && !residueGitStateOK(p.ClonePath, gitErr) {
 			input.CleanupStatus = polecat.CleanupUnknown
 			input.GitCheckFailed = true
 			input.GitCheckFailedReason = fmt.Sprintf("git_state=unknown path=%s: %v", p.ClonePath, gitErr)
+		} else if gitErr != nil {
+			// Provably empty residue tree: nothing can be at risk in it.
+			input.CleanupStatus = polecat.CleanupClean
+			status.Diagnostics = append(status.Diagnostics, fmt.Sprintf("empty_worktree_residue path=%s treated as clean (git: %v)", p.ClonePath, gitErr))
 		} else if gitState.Clean {
 			input.CleanupStatus = polecat.CleanupClean
 		} else if gitState.UnpushedCommits > 0 {
@@ -1235,9 +1253,14 @@ func runPolecatCheckRecovery(cmd *cobra.Command, args []string) error {
 }
 
 func applyGitStateToWorkstateInput(input *polecat.WorkstateInput, worktreePath string, gitState *GitState, gitErr error) {
-	if gitErr != nil {
+	if gitErr != nil && !residueGitStateOK(worktreePath, gitErr) {
 		input.GitCheckFailed = true
 		input.GitCheckFailedReason = recoveryGitStateBlocker(worktreePath, gitState, gitErr)
+		return
+	}
+	if gitErr != nil {
+		// Provably empty residue tree: no git facts to overlay; the caller has
+		// already recorded the clean treatment.
 		return
 	}
 	if gitState == nil || gitState.Clean {
@@ -1474,6 +1497,10 @@ func activeMRBlocker(bd issueShower, mrID, sourceHint string, requireGitSafe, gi
 }
 
 func hasSubmittableWorkForRecovery(worktreePath string, targetRefs []string, gitState *GitState, gitErr error) bool {
+	if residueGitStateOK(worktreePath, gitErr) {
+		// An empty residue tree holds no commits; there is nothing to submit.
+		return false
+	}
 	g := git.NewGit(worktreePath)
 	branch, _ := g.CurrentBranch()
 	if status, err := g.BranchTargetStatus(branch, "origin", targetRefs); err == nil {

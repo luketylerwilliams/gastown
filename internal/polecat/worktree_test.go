@@ -73,3 +73,73 @@ func TestVerifyWorktreeExistsStructuralFailures(t *testing.T) {
 		}
 	})
 }
+
+func TestClassifyWorktreeResidue(t *testing.T) {
+	tmp := t.TempDir()
+
+	t.Run("missing path", func(t *testing.T) {
+		if got := ClassifyWorktreeResidue(filepath.Join(tmp, "nope")); got != ResidueMissing {
+			t.Fatalf("ClassifyWorktreeResidue(missing) = %v, want %v", got, ResidueMissing)
+		}
+	})
+
+	t.Run("file path", func(t *testing.T) {
+		path := filepath.Join(tmp, "file")
+		if err := os.WriteFile(path, []byte("x"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if got := ClassifyWorktreeResidue(path); got != ResidueNotDir {
+			t.Fatalf("ClassifyWorktreeResidue(file) = %v, want %v", got, ResidueNotDir)
+		}
+	})
+
+	t.Run("empty tree with nested empty dirs", func(t *testing.T) {
+		path := filepath.Join(tmp, "residue", "apps", "agent-orchestrator", "policies")
+		if err := os.MkdirAll(path, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if got := ClassifyWorktreeResidue(path); got != ResidueEmptyTree {
+			t.Fatalf("ClassifyWorktreeResidue(empty tree) = %v, want %v", got, ResidueEmptyTree)
+		}
+	})
+
+	t.Run("tree with a file is not residue", func(t *testing.T) {
+		path := filepath.Join(tmp, "with-file", "sub")
+		if err := os.MkdirAll(path, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(path, "leftover.txt"), []byte("data"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if got := ClassifyWorktreeResidue(path); got != ResidueHasFiles {
+			t.Fatalf("ClassifyWorktreeResidue(tree with file) = %v, want %v", got, ResidueHasFiles)
+		}
+	})
+
+	t.Run("tree with only hidden files is not residue", func(t *testing.T) {
+		path := filepath.Join(tmp, "hidden")
+		if err := os.MkdirAll(path, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(path, ".git"), []byte("gitdir: gone\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if got := ClassifyWorktreeResidue(path); got != ResidueHasFiles {
+			t.Fatalf("ClassifyWorktreeResidue(hidden file) = %v, want %v", got, ResidueHasFiles)
+		}
+	})
+
+	t.Run("unreadable entry fails closed", func(t *testing.T) {
+		path := filepath.Join(tmp, "unreadable")
+		if err := os.MkdirAll(path, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(filepath.Join(path, "locked"), 0000); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chmod(filepath.Join(path, "locked"), 0755) }()
+		if got := ClassifyWorktreeResidue(path); got != ResidueHasFiles {
+			t.Fatalf("ClassifyWorktreeResidue(unreadable entry) = %v, want fail-closed %v", got, ResidueHasFiles)
+		}
+	})
+}

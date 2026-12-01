@@ -2210,6 +2210,83 @@ func TestReclaimBrokenIdlePolecatFailsClosedWithoutSessionEvidence(t *testing.T)
 	}
 }
 
+// TestWorkstateInputTreatsEmptyResidueAsClean reproduces the aiso-dug loop:
+// a failed nuke leaves a root-owned empty directory tree (zero files) that git
+// can never answer questions about. The workstate input must treat that shape
+// as clean instead of failing closed on every git query error.
+func TestWorkstateInputTreatsEmptyResidueAsClean(t *testing.T) {
+	mgr, _ := setupCanonicalBranchManagerTest(t)
+
+	p, err := mgr.AddWithOptions("toast", AddOptions{})
+	if err != nil {
+		t.Fatalf("AddWithOptions: %v", err)
+	}
+
+	// Simulate the residue: wipe all content but keep an empty nested tree.
+	if err := os.RemoveAll(p.ClonePath); err != nil {
+		t.Fatal(err)
+	}
+	residuePath := filepath.Join(p.ClonePath, "apps", "agent-orchestrator", "policies")
+	if err := os.MkdirAll(residuePath, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if got := ClassifyWorktreeResidue(p.ClonePath); got != ResidueEmptyTree {
+		t.Fatalf("ClassifyWorktreeResidue = %v, want %v", got, ResidueEmptyTree)
+	}
+
+	input := mgr.workstateInputForPolecat("toast", StateIdle, "")
+	if input.GitCheckFailed {
+		t.Fatalf("empty residue must not set GitCheckFailed: reason=%q", input.GitCheckFailedReason)
+	}
+	if input.GitDirty || input.StashCount != 0 || input.UnpushedCommits != 0 {
+		t.Fatalf("empty residue must carry no git dirt: %+v", input)
+	}
+	if input.CleanupStatus != CleanupClean {
+		t.Fatalf("CleanupStatus = %q, want %q", input.CleanupStatus, CleanupClean)
+	}
+	d := DecideWorkstate(input)
+	if d.Verdict != WorkstateVerdictSafeToNuke {
+		t.Fatalf("verdict = %q reason=%q blockers=%v, want SAFE_TO_NUKE", d.Verdict, d.Reason, d.Blockers)
+	}
+	if d.CountsTowardCapacity {
+		t.Fatal("empty residue must not count toward capacity")
+	}
+}
+
+// TestWorkstateInputKeepsFailClosedOnContentResidue guards the safety invariant:
+// a path with any file in it keeps the original fail-closed behavior even when
+// git cannot run there.
+func TestWorkstateInputKeepsFailClosedOnContentResidue(t *testing.T) {
+	mgr, _ := setupCanonicalBranchManagerTest(t)
+
+	p, err := mgr.AddWithOptions("toast", AddOptions{})
+	if err != nil {
+		t.Fatalf("AddWithOptions: %v", err)
+	}
+
+	if err := os.RemoveAll(p.ClonePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(p.ClonePath, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(p.ClonePath, "leftover.txt"), []byte("wip"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if got := ClassifyWorktreeResidue(p.ClonePath); got != ResidueHasFiles {
+		t.Fatalf("ClassifyWorktreeResidue = %v, want %v", got, ResidueHasFiles)
+	}
+
+	input := mgr.workstateInputForPolecat("toast", StateIdle, "")
+	if !input.GitCheckFailed {
+		t.Fatal("path with content and broken git must keep GitCheckFailed")
+	}
+	d := DecideWorkstate(input)
+	if d.Verdict != WorkstateVerdictNeedsRecovery {
+		t.Fatalf("verdict = %q, want NEEDS_RECOVERY for unverifiable content", d.Verdict)
+	}
+}
+
 // TestAddWithOptions_RollbackReleasesName verifies that when AddWithOptions fails,
 // the allocated name is released back to the pool and the polecat directory is cleaned up.
 // Regression test for gt-2vs22: cleanupOnError previously only removed the directory,
