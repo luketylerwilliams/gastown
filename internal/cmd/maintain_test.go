@@ -1,6 +1,8 @@
 package cmd
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -60,9 +62,10 @@ func TestMaintainThreshold(t *testing.T) {
 func TestMaintainDBInfo(t *testing.T) {
 	// Verify the struct can hold expected values.
 	info := maintainDBInfo{
-		name:        "gastown",
-		commitCount: 500,
-		hasBackup:   true,
+		name:                "gastown",
+		commitCount:         500,
+		hasBackup:           true,
+		hasFederationRemote: true,
 	}
 	if info.name != "gastown" {
 		t.Errorf("expected name gastown, got %s", info.name)
@@ -72,6 +75,59 @@ func TestMaintainDBInfo(t *testing.T) {
 	}
 	if !info.hasBackup {
 		t.Error("expected hasBackup true")
+	}
+	if !info.hasFederationRemote {
+		t.Error("expected hasFederationRemote true")
+	}
+}
+
+func TestMaintainHasFederationRemote(t *testing.T) {
+	cases := []struct {
+		name    string
+		config  string
+		wantFed bool
+	}{
+		{
+			name:    "sync block with remote (indented value)",
+			config:  "prefix: dkst\nsync:\n    remote: \"git+http://host/luke/beads-dk.git\"\n",
+			wantFed: true,
+		},
+		{
+			name:    "no sync block",
+			config:  "prefix: pcd\nexport.auto: \"false\"\nstorage.backend: dolt\n",
+			wantFed: false,
+		},
+		{
+			name:    "commented-out remote only",
+			config:  "prefix: dkst\nsync:\n#    remote: \"http://host/x.git\"\n",
+			wantFed: false,
+		},
+		{
+			name:    "sync block empty then other key",
+			config:  "sync:\n    attempts: 3\nother:\n    remote: \"http://host/y.git\"\n",
+			wantFed: false,
+		},
+		{
+			name:    "commented sync line not a section",
+			config:  "# sync:\nprefix: x\n",
+			wantFed: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			rig := "dkst"
+			dir := filepath.Join(root, rig, ".beads")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(tc.config), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if got := maintainHasFederationRemote(root, rig); got != tc.wantFed {
+				t.Errorf("maintainHasFederationRemote()=%v want %v for:\n%s", got, tc.wantFed, tc.config)
+			}
+		})
 	}
 }
 
