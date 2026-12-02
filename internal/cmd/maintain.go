@@ -72,6 +72,11 @@ type maintainDBInfo struct {
 	name        string
 	commitCount int
 	hasBackup   bool
+	// hasFederationRemote is true when the rig backing this database is
+	// federated (bd sync pushes to a refs/dolt/data remote). Flattening such a
+	// database rewrites its history onto the init root and orphans the remote's
+	// pre-flatten chain, which breaks multi-replica Dolt sync (hq-34bp).
+	hasFederationRemote bool
 }
 
 func runMaintain(cmd *cobra.Command, args []string) error {
@@ -110,18 +115,25 @@ func runMaintain(cmd *cobra.Command, args []string) error {
 			info.commitCount = count
 		}
 		info.hasBackup = maintainHasBackup(config.DataDir, dbName)
+		info.hasFederationRemote = maintainHasFederationRemote(townRoot, dbName)
 		dbInfos = append(dbInfos, info)
 	}
 
 	// Display plan.
 	flattenCount := 0
+	skipFederationCount := 0
 	backupCount := 0
 	fmt.Printf("\n%s Maintenance plan:\n", style.Bold.Render("●"))
 	for _, db := range dbInfos {
 		tags := ""
-		if db.commitCount >= maintainThreshold {
+		if db.commitCount >= maintainThreshold && !db.hasFederationRemote {
 			tags += fmt.Sprintf(" %s", style.Warning.Render("→ flatten"))
 			flattenCount++
+		} else if db.commitCount >= maintainThreshold && db.hasFederationRemote {
+			// Over threshold but federated — flatten would break sync federation
+			// (hq-34bp), so we compact via GC only and leave history intact.
+			tags += fmt.Sprintf(" %s", style.Dim.Render("⊘ skip-flatten (federated)"))
+			skipFederationCount++
 		}
 		if db.hasBackup {
 			tags += fmt.Sprintf(" %s", style.Dim.Render("[backup]"))
@@ -132,6 +144,9 @@ func runMaintain(cmd *cobra.Command, args []string) error {
 	fmt.Printf("\n  Databases: %d\n", len(dbInfos))
 	fmt.Printf("  Will backup: %d\n", backupCount)
 	fmt.Printf("  Will flatten: %d (threshold: %d commits)\n", flattenCount, maintainThreshold)
+	if skipFederationCount > 0 {
+		fmt.Printf("  Skipping flatten (federated): %d\n", skipFederationCount)
+	}
 	fmt.Printf("  Will gc: %d\n", len(dbInfos))
 
 	if maintainDryRun {
@@ -195,6 +210,12 @@ func runMaintain(cmd *cobra.Command, args []string) error {
 			if db.commitCount < maintainThreshold {
 				continue
 			}
+			if db.hasFederationRemote {
+				// Federated: flatten would rewrite history and break bd sync
+				// federation (hq-34bp). GC still runs in Phase 5 to compact.
+				fmt.Printf("  %s %s: skipping flatten (federated remote) — GC only\n", style.Dim.Render("⊘"), db.name)
+				continue
+			}
 			preCount := db.commitCount
 			if err := maintainFlattenDB(config, db.name); err != nil {
 				fmt.Printf("  %s %s: flatten failed: %v\n", style.Bold.Render("✗"), db.name, err)
@@ -246,6 +267,50 @@ func maintainCountCommits(config *doltserver.Config, dbName string) (int, error)
 		return 0, err
 	}
 	return count, nil
+}
+
+// maintainHasFederationRemote reports whether the rig backing dbName is
+// federated — i.e. its .beads/config.yaml declares a sync.remote (the
+// refs/dolt/data Gitea remote that bd sync pushes/pulls). Such databases must
+// NOT be flattened: flatten rewrites history onto the init root and orphans the
+// remote's pre-flatten chain, breaking multi-replica Dolt sync (hq-34bp).
+//
+// The Dolt server stores one DB per rig under townRoot/<rig>/.beads/, so we read
+// the same config.yaml the beads-sync plugin uses. A missing/unreadable config
+// means "not federated" (safe default: behave as before).
+func maintainHasFederationRemote(townRoot, dbName string) bool {
+	cfgPath := filepath.Join(townRoot, dbName, ".beads", "config.yaml")
+	data, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return false
+	}
+	// Look for a non-commented 'remote:' line inside a 'sync:' block. We do a
+	// lightweight scan rather than pulling in a YAML parser: the beads-sync
+	// plugin itself keys off the presence of sync.remote, and the format is
+	// stable (see each rig's .beads/config.yaml).
+	inSync := false
+	for _, line := range strings.Split(string(data), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		// A top-level key (no leading whitespace) starts a new section; only
+		// 'sync:' keeps us inside the block we care about.
+		isTopLevel := line[0] != ' ' && line[0] != '\t'
+		if isTopLevel {
+			inSync = strings.HasPrefix(trimmed, "sync:")
+			continue
+		}
+		// Indented line inside the sync block.
+		if inSync && strings.Contains(trimmed, "remote:") {
+			idx := strings.Index(trimmed, "remote:")
+			rest := strings.TrimSpace(trimmed[idx+len("remote:"):])
+			if rest != "" && !strings.HasPrefix(rest, "#") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // maintainHasBackup checks if a database has a <name>-backup remote configured.
