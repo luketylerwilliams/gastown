@@ -131,6 +131,31 @@ func TestMaintainHasFederationRemote(t *testing.T) {
 	}
 }
 
+func TestMaintainHasFederationRemote_TownDBFallback(t *testing.T) {
+	root := t.TempDir()
+
+	// Town DB "hq" has no per-rig directory; its config lives at <root>/.beads/.
+	if err := os.MkdirAll(filepath.Join(root, ".beads"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".beads", "metadata.json"),
+		[]byte(`{"backend":"dolt","database":"dolt","dolt_database":"hq"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".beads", "config.yaml"),
+		[]byte("prefix: hq\nsync:\n    remote: \"git+http://host/luke/beads-hq.git\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := maintainHasFederationRemote(root, "hq"); !got {
+		t.Error("maintainHasFederationRemote(hq)=false, want true (town DB fallback)")
+	}
+	// A non-town db with no config must still be non-federated.
+	if got := maintainHasFederationRemote(root, "postiz_clone"); got {
+		t.Error("maintainHasFederationRemote(postiz_clone)=true, want false")
+	}
+}
+
 func TestMaintainConstants(t *testing.T) {
 	if defaultMaintainThreshold != 100 {
 		t.Errorf("expected default threshold 100, got %d", defaultMaintainThreshold)

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -279,9 +280,8 @@ func maintainCountCommits(config *doltserver.Config, dbName string) (int, error)
 // the same config.yaml the beads-sync plugin uses. A missing/unreadable config
 // means "not federated" (safe default: behave as before).
 func maintainHasFederationRemote(townRoot, dbName string) bool {
-	cfgPath := filepath.Join(townRoot, dbName, ".beads", "config.yaml")
-	data, err := os.ReadFile(cfgPath)
-	if err != nil {
+	data, ok := readBeadsConfigForDB(townRoot, dbName)
+	if !ok {
 		return false
 	}
 	// Look for a non-commented 'remote:' line inside a 'sync:' block. We do a
@@ -311,6 +311,32 @@ func maintainHasFederationRemote(townRoot, dbName string) bool {
 		}
 	}
 	return false
+}
+
+// readBeadsConfigForDB locates the .beads/config.yaml that backs a Dolt
+// database name. Normal rigs live at <townRoot>/<db>/.beads/config.yaml. The
+// town DB (e.g. "hq") has no per-rig directory — its config lives at
+// <townRoot>/.beads/config.yaml, and <townRoot>/.beads/metadata.json records
+// dolt_database as the town DB name. Without this fallback the town DB was
+// misclassified as non-federated and flattened, re-breaking bd sync (hq-hvqd).
+func readBeadsConfigForDB(townRoot, dbName string) ([]byte, bool) {
+	cfgPath := filepath.Join(townRoot, dbName, ".beads", "config.yaml")
+	if data, err := os.ReadFile(cfgPath); err == nil {
+		return data, true
+	}
+	// Fallback: the town DB stores its beads under <townRoot>/.beads/.
+	metaPath := filepath.Join(townRoot, ".beads", "metadata.json")
+	if meta, err := os.ReadFile(metaPath); err == nil {
+		var m struct {
+			DoltDatabase string `json:"dolt_database"`
+		}
+		if json.Unmarshal(meta, &m) == nil && m.DoltDatabase == dbName {
+			if data, err := os.ReadFile(filepath.Join(townRoot, ".beads", "config.yaml")); err == nil {
+				return data, true
+			}
+		}
+	}
+	return nil, false
 }
 
 // maintainHasBackup checks if a database has a <name>-backup remote configured.
