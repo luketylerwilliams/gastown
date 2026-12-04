@@ -177,12 +177,103 @@ func checkServerHealth(townRoot string) *ServerHealth {
 	return sh
 }
 
+// existingDatabases returns the set of database names present on the Dolt
+// server, via a single SHOW DATABASES over one connection (no database in
+// the DSN, so no USE/ComInitDB is sent). Returns nil on any error so
+// callers fall back to probing the full production list (legacy behavior).
+//
+// hq-wisp-649: prevents driver-level USE (ComInitDB) probes against missing
+// databases. Each such probe emits a per-connection "database not found"
+// error burst on the server, and on dolt 2.7.6 those bursts drove sustained
+// CPU spin (3.45 cores, 89 threads) on the shared server.
+func existingDatabases(port int) map[string]bool {
+	dsn := buildDoltDSN("root", port, "", dsnOpts{
+		ParseTime:   true,
+		Timeout:     "5s",
+		ReadTimeout: "10s",
+	})
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		return nil
+	}
+	defer db.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	rows, err := db.QueryContext(ctx, "SHOW DATABASES")
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	existing := make(map[string]bool)
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			continue
+		}
+		existing[name] = true
+	}
+	return existing
+}
+
+// productionDatabaseNames returns the production database list for health
+// probes, pruned to databases that actually exist on the server.
+//
+// hq-w68p1: the legacy hardcoded {hq, gt, mo} list is the source of the
+// recurring "database not found: mo" ComInitDB storms — every `gt health`
+// invocation opened per-DB handshake connections against 'mo' (a database
+// that has never been provisioned; molecule beads live in hq), hammering the
+// shared Dolt server with ~10-20 failed USEs per run. A town whose DB names
+// all exist behaves identically to the legacy list; unknown names are
+// reported as zeroed entries instead of being probed. nil = discovery
+// failed; callers fall back to the full legacy list (legacy behavior).
+func productionDatabaseNames(port int) []string {
+	return filteredProductionDBs(port, []string{"hq", "gt", "mo"})
+}
+
+// filteredProductionDBs splits wanted into the DBs present on the server and
+// those absent (reported zeroed, never probed). Test seam for
+// productionDatabaseNames.
+func filteredProductionDBs(port int, wanted []string) []string {
+	existing := existingDatabases(port)
+	if existing == nil {
+		return wanted
+	}
+	var kept []string
+	for _, name := range wanted {
+		if existing[name] {
+			kept = append(kept, name)
+		}
+	}
+	if kept == nil {
+		// Server reachable but none of the expected DBs exist: keep the
+		// legacy output shape (zeroed rows) rather than printing nothing.
+		return wanted
+	}
+	return kept
+}
+
 func checkDatabaseHealth(port int) []DatabaseHealth {
-	productionDBs := []string{"hq", "gt", "mo"}
+	productionDBs := productionDatabaseNames(port)
+	// hq-wisp-649: probe only databases that exist on the server. A driver-
+	// level USE against a missing database floods the server log with
+	// per-connection errors and drove sustained CPU spin. nil = discovery
+	// failed, fall back to probing everything (legacy behavior).
+	existing := existingDatabases(port)
 	var results []DatabaseHealth
 
 	for _, dbName := range productionDBs {
 		dh := DatabaseHealth{Name: dbName}
+
+		if existing != nil && !existing[dbName] {
+			// Missing database: report zeroed counts (identical output to
+			// the previous query-failure path) without opening the
+			// connection that would emit the server-side error burst.
+			results = append(results, dh)
+			continue
+		}
 
 		// wa-d6f: socket-first DSN (TCP fallback) to avoid TIME_WAIT churn
 		// from short-lived gt-CLI calls into Dolt.
@@ -219,7 +310,9 @@ func checkDatabaseHealth(port int) []DatabaseHealth {
 }
 
 func checkPollution(port int) []PollutionRecord {
-	productionDBs := []string{"hq", "gt", "mo"}
+	productionDBs := productionDatabaseNames(port)
+	// hq-wisp-649: skip missing databases (see existingDatabases).
+	existing := existingDatabases(port)
 	var records []PollutionRecord
 
 	// Known pollution patterns to check in the issues table.
@@ -237,6 +330,10 @@ func checkPollution(port int) []PollutionRecord {
 	}
 
 	for _, dbName := range productionDBs {
+		if existing != nil && !existing[dbName] {
+			continue
+		}
+
 		// wa-d6f: socket-first DSN (TCP fallback) — same rationale as above.
 		dsn := buildDoltDSN("root", port, dbName, dsnOpts{
 			ParseTime:   true,
