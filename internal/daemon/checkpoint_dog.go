@@ -187,7 +187,62 @@ func (d *Daemon) checkpointWorktree(workDir, rigName, polecatName string) bool {
 	}
 
 	d.logger.Printf("checkpoint_dog: created WIP checkpoint in %s/%s", rigName, polecatName)
+	published := d.publishCheckpointBranch(workDir)
+	if published {
+		d.logger.Printf("checkpoint_dog: published checkpoint branch %s/%s", rigName, polecatName)
+	}
 	return true
+}
+
+// publishCheckpointBranch pushes a polecat's HEAD to origin under an explicit
+// refspec so checkpoint commits survive a polecat death that cleans up its
+// worktree (hq-zy756 / hq-5d4ko). A plain "git push" is not enough: polecat
+// worktrees are created with the rig default branch (usually main) as their
+// upstream, so the push is rejected as a non-fast-forward and the checkpoint
+// never leaves the box.
+//
+// Publishing is best-effort: failures are logged and never fail the
+// checkpoint. Only polecat/* branches are ever published — a checkpoint in a
+// rig or mayor worktree must never push to main. The push is skipped when
+// origin already has HEAD for that branch (the dog runs on a short cadence).
+// Returns true when a publish push succeeded.
+func (d *Daemon) publishCheckpointBranch(workDir string) bool {
+	branch, err := gtgit.NewGit(workDir).CurrentBranch()
+	if err != nil {
+		d.logger.Printf("checkpoint_dog: cannot resolve branch to publish in %s: %v", workDir, err)
+		return false
+	}
+	if branch == "" || branch == "HEAD" || !strings.HasPrefix(branch, "polecat/") {
+		return false
+	}
+	if !checkpointBranchNeedsPublish(workDir, branch) {
+		return false
+	}
+	out, err := runGitCmd(workDir, "push", "origin", "HEAD:refs/heads/"+branch)
+	if err != nil {
+		d.logger.Printf("checkpoint_dog: WARN publish %s failed in %s: %v (%s)",
+			branch, workDir, err, strings.TrimSpace(out))
+		return false
+	}
+	return true
+}
+
+// checkpointBranchNeedsPublish reports whether HEAD is missing from (or
+// behind) refs/remotes/origin/<branch> locally. This is a cheap existence
+// check so a short patrol cadence does not push worktrees already published
+// by the agent itself. When local refs cannot be read the branch is assumed
+// to need publishing (fail toward durability).
+func checkpointBranchNeedsPublish(workDir, branch string) bool {
+	remoteRef, err := runGitCmd(workDir, "rev-parse", "--verify", "-q",
+		"refs/remotes/origin/"+branch)
+	if err != nil {
+		return true
+	}
+	head, err := runGitCmd(workDir, "rev-parse", "HEAD")
+	if err != nil {
+		return true
+	}
+	return strings.TrimSpace(remoteRef) != strings.TrimSpace(head)
 }
 
 // isGitWorktree reports whether the given directory is the root of a git

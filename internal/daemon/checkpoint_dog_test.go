@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"fmt"
 	"io"
 	"log"
 	"os"
@@ -284,6 +285,165 @@ func TestCheckpointWorktreeSkipsRuntimeOnlyNestedArtifacts(t *testing.T) {
 	}
 	if got := strings.TrimSpace(mustRunGit(t, workDir, "diff", "--", "web/.beads/redirect")); got == "" {
 		t.Fatal("nested runtime artifact change was lost; want it left unstaged in worktree")
+	}
+}
+
+// setupCheckpointPublishRepo builds a work repo whose origin is a local bare
+// clone seeded with branchName at the initial commit, mirroring how a polecat
+// worktree starts on (or behind) the rig default branch on origin.
+func setupCheckpointPublishRepo(t *testing.T, branchName string) (workDir, originDir string) {
+	t.Helper()
+	base := t.TempDir()
+	workDir = filepath.Join(base, "work")
+	originDir = filepath.Join(base, "origin.git")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustRunGit(t, workDir, "init", "-b", "main")
+	mustRunGit(t, workDir, "config", "user.name", "Checkpoint Dog")
+	mustRunGit(t, workDir, "config", "user.email", "checkpoint@example.com")
+	if err := os.WriteFile(filepath.Join(workDir, "file.txt"), []byte("base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustRunGit(t, workDir, "add", "file.txt")
+	mustRunGit(t, workDir, "commit", "-m", "initial")
+	mustRunGit(t, workDir, "branch", branchName)
+	mustRunGit(t, workDir, "checkout", branchName)
+
+	out := mustRunGit(t, workDir, "rev-parse", "HEAD")
+	mustRunGit(t, workDir, "init", "--bare", originDir)
+	// Seed origin with the branch (and main, the upstream polecat worktrees
+	// inherit from their spawn point) at the initial commit only.
+	mustRunGit(t, workDir, "push", originDir,
+		fmt.Sprintf("%s:refs/heads/%s", strings.TrimSpace(out), branchName))
+	if branchName != "main" {
+		mustRunGit(t, workDir, "push", originDir, "main:refs/heads/main")
+		mustRunGit(t, workDir, "update-ref", "refs/remotes/origin/main", strings.TrimSpace(out))
+	}
+	// Simulate a stale fetch: origin/<branch> exists locally at the old tip.
+	mustRunGit(t, workDir, "update-ref", "refs/remotes/origin/"+branchName, strings.TrimSpace(out))
+	mustRunGit(t, workDir, "remote", "add", "origin", originDir)
+	return workDir, originDir
+}
+
+func writeCheckpointChange(t *testing.T, workDir string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(workDir, "file.txt"), []byte("checkpoint me\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// hq-5d4ko acceptance 1+2: a checkpoint commit on a polecat branch whose
+// upstream is the rig default branch must still be published to origin via an
+// explicit refspec within the patrol cycle.
+func TestCheckpointWorktreePublishesPolecatBranchDespiteUpstreamMain(t *testing.T) {
+	workDir, originDir := setupCheckpointPublishRepo(t, "polecat/rust/epic-1")
+	// The GT polecat shape: branch was created from main, so its upstream
+	// resolves to origin/main. A plain push would be rejected here.
+	mustRunGit(t, workDir, "branch", "--set-upstream-to=origin/main",
+		"polecat/rust/epic-1", "--")
+
+	writeCheckpointChange(t, workDir)
+	d := &Daemon{logger: log.New(io.Discard, "", 0)}
+	if !d.checkpointWorktree(workDir, "rig", "rust") {
+		t.Fatal("checkpointWorktree did not create a checkpoint commit")
+	}
+
+	head := strings.TrimSpace(mustRunGit(t, workDir, "rev-parse", "HEAD"))
+	remoteRef := strings.TrimSpace(mustRunGit(t, originDir,
+		"rev-parse", "--verify", "refs/heads/polecat/rust/epic-1"))
+	if remoteRef != head {
+		t.Fatalf("origin branch at %s, want checkpoint HEAD %s (checkpoint not published)", remoteRef, head)
+	}
+}
+
+// hq-5d4ko acceptance 4: publish is best-effort — a failing push must not
+// fail the checkpoint.
+func TestCheckpointPublishFailureDoesNotFailCheckpoint(t *testing.T) {
+	workDir, originDir := setupCheckpointPublishRepo(t, "polecat/rust/epic-1")
+	mustRunGit(t, workDir, "branch", "--set-upstream-to=origin/main",
+		"polecat/rust/epic-1", "--")
+
+	writeCheckpointChange(t, workDir)
+	// Make the push unable to reach origin.
+	mustRunGit(t, workDir, "remote", "set-url", "origin", filepath.Join(t.TempDir(), "gone.git"))
+
+	d := &Daemon{logger: log.New(io.Discard, "", 0)}
+	if !d.checkpointWorktree(workDir, "rig", "rust") {
+		t.Fatal("failed publish must not fail the checkpoint commit")
+	}
+	// And the remote really has nothing new.
+	if _, err := runGitCmd(originDir, "rev-parse", "--verify",
+		"refs/heads/polecat/rust/epic-1^2"); err == nil {
+		t.Fatal("origin unexpectedly received a checkpoint commit")
+	}
+}
+
+// The dog must never publish anything but polecat/* branches — a checkpoint in
+// a rig or mayor worktree must not push to main.
+func TestCheckpointPublishSkipsNonPolecatBranches(t *testing.T) {
+	base := t.TempDir()
+	workDir := filepath.Join(base, "work")
+	originDir := filepath.Join(base, "origin.git")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustRunGit(t, workDir, "init", "-b", "main")
+	mustRunGit(t, workDir, "config", "user.name", "Checkpoint Dog")
+	mustRunGit(t, workDir, "config", "user.email", "checkpoint@example.com")
+	if err := os.WriteFile(filepath.Join(workDir, "file.txt"), []byte("base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustRunGit(t, workDir, "add", "file.txt")
+	mustRunGit(t, workDir, "commit", "-m", "initial")
+	mustRunGit(t, workDir, "init", "--bare", originDir)
+	mustRunGit(t, workDir, "push", originDir, "main:refs/heads/main")
+	mustRunGit(t, workDir, "remote", "add", "origin", originDir)
+
+	writeCheckpointChange(t, workDir)
+
+	d := &Daemon{logger: log.New(io.Discard, "", 0)}
+	if !d.checkpointWorktree(workDir, "rig", "mayor") {
+		t.Fatal("checkpointWorktree did not create a checkpoint commit")
+	}
+	head := strings.TrimSpace(mustRunGit(t, workDir, "rev-parse", "HEAD"))
+	remoteMain := strings.TrimSpace(mustRunGit(t, originDir, "rev-parse", "--verify", "refs/heads/main"))
+	if remoteMain == head {
+		t.Fatal("checkpoint to a worktree on main must never publish to origin main")
+	}
+}
+
+// Already-published HEADs (agent pushed its own work) must not be re-pushed
+// every patrol.
+func TestCheckpointPublishSkipsUpToDateBranch(t *testing.T) {
+	workDir, _ := setupCheckpointPublishRepo(t, "polecat/rust/epic-1")
+	writeCheckpointChange(t, workDir)
+	mustRunGit(t, workDir, "add", "file.txt")
+	mustRunGit(t, workDir, "commit", "-m", "agent pushed this")
+	// Origin has HEAD both locally (stale fetch refs) and remotely.
+	mustRunGit(t, workDir, "push", "origin", "HEAD:refs/heads/polecat/rust/epic-1")
+
+	d := &Daemon{logger: log.New(io.Discard, "", 0)}
+	if d.publishCheckpointBranch(workDir) {
+		t.Fatal("publishCheckpointBranch re-published an up-to-date branch")
+	}
+}
+
+// No checkpoint commit means nothing to publish: the origin branch stays at
+// its old tip.
+func TestCheckpointNoCommitDoesNotPublish(t *testing.T) {
+	workDir, originDir := setupCheckpointPublishRepo(t, "polecat/rust/epic-1")
+	before := strings.TrimSpace(mustRunGit(t, originDir,
+		"rev-parse", "--verify", "refs/heads/polecat/rust/epic-1"))
+
+	d := &Daemon{logger: log.New(io.Discard, "", 0)}
+	if d.checkpointWorktree(workDir, "rig", "rust") {
+		t.Fatal("checkpointWorktree created a commit in a clean worktree")
+	}
+	after := strings.TrimSpace(mustRunGit(t, originDir,
+		"rev-parse", "--verify", "refs/heads/polecat/rust/epic-1"))
+	if after != before {
+		t.Fatalf("origin branch moved from %s to %s without a checkpoint", before, after)
 	}
 }
 
