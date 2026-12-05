@@ -455,7 +455,10 @@ func updateAgentHeartbeat(agentBead, beadsDir string) error {
 	defer cancel()
 
 	cmd := beads.CommandContext(ctx, filepath.Dir(beadsDir), beadsDir, beads.MutationPinned, args...)
-	return cmd.Run()
+	if err := bdRunWithRetry(cmd, 3); err != nil {
+		return err
+	}
+	return nil
 }
 
 // setAgentIdleCycles sets the idle:N label on an agent bead.
@@ -491,7 +494,7 @@ func setAgentIdleCycles(agentBead, beadsDir string, cycles int) error {
 
 	cmd := beads.CommandContext(ctx, filepath.Dir(beadsDir), beadsDir, beads.MutationPinned, args...)
 
-	if err := cmd.Run(); err != nil {
+	if err := bdRunWithRetry(cmd, 3); err != nil {
 		return fmt.Errorf("setting idle label: %w", err)
 	}
 
@@ -525,7 +528,7 @@ func setAgentBackoffUntil(agentBead, beadsDir string, until time.Time) error {
 	defer cancel()
 
 	cmd := beads.CommandContext(ctx, filepath.Dir(beadsDir), beadsDir, beads.MutationPinned, args...)
-	if err := cmd.Run(); err != nil {
+	if err := bdRunWithRetry(cmd, 3); err != nil {
 		return fmt.Errorf("setting backoff-until label: %w", err)
 	}
 	return nil
@@ -566,7 +569,7 @@ func clearAgentBackoffUntil(agentBead, beadsDir string) error {
 	defer cancel()
 
 	cmd := beads.CommandContext(ctx, filepath.Dir(beadsDir), beadsDir, beads.MutationPinned, args...)
-	if err := cmd.Run(); err != nil {
+	if err := bdRunWithRetry(cmd, 3); err != nil {
 		return fmt.Errorf("clearing backoff-until label: %w", err)
 	}
 	return nil

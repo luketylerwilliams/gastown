@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -237,7 +238,7 @@ func modifyAgentState(agentBead, beadsDir string, hasIncr bool) error {
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 
-	if err := cmd.Run(); err != nil {
+	if err := bdRunWithRetry(cmd, 3); err != nil {
 		errMsg := strings.TrimSpace(stderr.String())
 		if errMsg != "" {
 			return fmt.Errorf("%s", errMsg)
@@ -253,32 +254,40 @@ func modifyAgentState(agentBead, beadsDir string, hasIncr bool) error {
 // getAgentLabels retrieves state labels from an agent bead.
 // Returns only labels in key:value format, parsed into a map.
 // State labels are those with a : separator (e.g., idle:3, backoff:2m).
+//
+// hq-yi0m: wraps getAllAgentLabels with transient-error retry so a single
+// Dolt contention failure doesn't kill the patrol session.
 func getAgentLabels(agentBead, beadsDir string) (map[string]string, error) {
-	allLabels, err := getAllAgentLabels(agentBead, beadsDir)
+	var labels map[string]string
+	err := readWithTransientRetry(func() error {
+		allLabels, err := getAllAgentLabels(agentBead, beadsDir)
+		if err != nil {
+			return err
+		}
+		// Parse state labels (those with : separator) into key:value map.
+		// Labels like "gt:agent" and "gt:maint-test:1" share the prefix "gt"
+		// so a naive SplitN(label, ":", 2) collides. Use the full label as key
+		// with an empty value to preserve all colon-containing labels distinctly.
+		// For true key=value state labels (set via --set key=value), the key is
+		// the part before the FIRST colon and value is the rest — but only when
+		// there is exactly one colon (simple key:value). Multi-colon labels are
+		// stored as full-label keys with empty values.
+		labels = make(map[string]string)
+		for _, label := range allLabels {
+			colons := strings.Count(label, ":")
+			if colons == 1 {
+				parts := strings.SplitN(label, ":", 2)
+				labels[parts[0]] = parts[1]
+			} else if colons > 1 {
+				// Multi-colon label (e.g., "gt:maint-test:1"): store as full key
+				labels[label] = ""
+			}
+		}
+		return nil
+	}, 3)
 	if err != nil {
 		return nil, err
 	}
-
-	// Parse state labels (those with : separator) into key:value map.
-	// Labels like "gt:agent" and "gt:maint-test:1" share the prefix "gt"
-	// so a naive SplitN(label, ":", 2) collides. Use the full label as key
-	// with an empty value to preserve all colon-containing labels distinctly.
-	// For true key=value state labels (set via --set key=value), the key is
-	// the part before the FIRST colon and value is the rest — but only when
-	// there is exactly one colon (simple key:value). Multi-colon labels are
-	// stored as full-label keys with empty values.
-	labels := make(map[string]string)
-	for _, label := range allLabels {
-		colons := strings.Count(label, ":")
-		if colons == 1 {
-			parts := strings.SplitN(label, ":", 2)
-			labels[parts[0]] = parts[1]
-		} else if colons > 1 {
-			// Multi-colon label (e.g., "gt:maint-test:1"): store as full key
-			labels[label] = ""
-		}
-	}
-
 	return labels, nil
 }
 
@@ -289,6 +298,11 @@ func getAgentLabels(agentBead, beadsDir string) (map[string]string, error) {
 const bdCallTimeout = 30 * time.Second
 
 // getAllAgentLabels retrieves all labels (including non-state) from an agent bead.
+//
+// hq-yi0m: under high Dolt contention, the bd subprocess can die with a
+// transient SQL error ("context canceled", "connection was closed", "broken
+// pipe"). Retrying 3 times with short backoff recovers from these transient
+// failures without the caller needing to know about them.
 func getAllAgentLabels(agentBead, beadsDir string) ([]string, error) {
 	args := []string{"show", agentBead, "--json"}
 
@@ -342,4 +356,67 @@ func parseAgentBeadLabels(stdout, stderr []byte, agentBead string) ([]string, er
 	}
 
 	return issues[0].Labels, nil
+}
+
+// isTransientDoltError reports whether an error looks like a transient Dolt
+// server contention failure. These errors are safe to retry because the Dolt
+// server is alive but temporarily overloaded.
+func isTransientDoltError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	// These are the exact error strings seen in Dolt logs during the crash storm.
+	transientMarkers := []string{
+		"context canceled",
+		"connection was closed",
+		"nothing to commit",
+		"broken pipe",
+		"connection went away",
+		"bad connection",
+		"EOF",
+	}
+	for _, m := range transientMarkers {
+		if strings.Contains(msg, m) {
+			return true
+		}
+	}
+	return false
+}
+
+// readWithTransientRetry runs fn up to maxRetries times, retrying on transient
+// Dolt contention errors with a short backoff. On final failure returns the
+// last error.
+func readWithTransientRetry(fn func() error, maxRetries int) error {
+	var lastErr error
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		if err := fn(); err != nil {
+			lastErr = err
+			if attempt < maxRetries && isTransientDoltError(err) {
+				time.Sleep(time.Duration(attempt+1) * 500 * time.Millisecond)
+				continue
+			}
+			return err
+		}
+		return nil
+	}
+	return lastErr
+}
+
+// bdRunWithRetry runs a bd command up to maxRetries times, retrying on
+// transient Dolt contention errors. Returns the last error on final failure.
+func bdRunWithRetry(cmd *exec.Cmd, maxRetries int) error {
+	var lastErr error
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		if err := cmd.Run(); err != nil {
+			lastErr = err
+			if attempt < maxRetries && isTransientDoltError(err) {
+				time.Sleep(time.Duration(attempt+1) * 500 * time.Millisecond)
+				continue
+			}
+			return err
+		}
+		return nil
+	}
+	return lastErr
 }
