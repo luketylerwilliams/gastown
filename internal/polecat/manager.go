@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -2943,7 +2944,17 @@ func (m *Manager) runSetupCommand(worktreePath string) error {
 	cmd.Dir = worktreePath
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	cmd.Env = append(os.Environ(),
+	// The daemon inherits the systemd user-scope PATH, which has no nvm node —
+	// npm/npx setup commands fail with "command not found" and roll back the
+	// spawn (dkst-snoz). Prepend the node toolchain before running the command.
+	env := util.NodeEnvPath(os.Getenv("PATH"))
+	cmd.Env = append(
+		// Replace any inherited PATH so the augmented one is the only entry for
+		// it — exec.Cmd uses the last duplicate of a key.
+		slices.DeleteFunc(os.Environ(), func(kv string) bool {
+			return strings.HasPrefix(kv, "PATH=")
+		}),
+		fmt.Sprintf("PATH=%s", env),
 		fmt.Sprintf("GT_WORKTREE_PATH=%s", worktreePath),
 		fmt.Sprintf("GT_RIG_PATH=%s", m.rig.Path),
 	)
