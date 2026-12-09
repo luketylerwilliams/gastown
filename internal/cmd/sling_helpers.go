@@ -1157,8 +1157,13 @@ func parseBondSpawnRootIDWithStatus(bondOut []byte, formulaName, beadID, fallbac
 // ensureFormulaRequiredVars appends missing required vars for formulas that enforce
 // strict var presence on direct bond paths.
 func ensureFormulaRequiredVars(formulaName string, vars []string) []string {
-	// Currently only mol-polecat-work has strict required vars on bond.
-	if formulaName != "mol-polecat-work" && formulaName != "polecat-work" {
+	// The polecat-work family enforces strict required vars on bond. This covers
+	// the base formula plus its monorepo / tdd variants and their bare aliases.
+	// Without backfill here, the dispatcher drops empty-valued command vars
+	// (e.g. typecheck_command="") when assembling bond args, and bd mol bond
+	// fails with "missing required variables" on any variant outside this list.
+	// See dkst-s15v / hq-uy1s1.
+	if !isPolecatWorkFormula(formulaName) {
 		return vars
 	}
 
@@ -1186,6 +1191,24 @@ func ensureFormulaRequiredVars(formulaName string, vars []string) []string {
 		}
 	}
 	return vars
+}
+
+// isPolecatWorkFormula reports whether a formula belongs to the polecat-work
+// family that enforces strict required vars on bd mol bond. It matches the base
+// formula and every monorepo / tdd variant (with or without the mol- prefix),
+// so dispatch backfills required command vars for all of them rather than only
+// mol-polecat-work. See dkst-s15v / hq-uy1s1.
+func isPolecatWorkFormula(formulaName string) bool {
+	switch formulaName {
+	case "mol-polecat-work",
+		"polecat-work",
+		"mol-polecat-work-monorepo",
+		"polecat-work-monorepo",
+		"mol-polecat-work-monorepo-tdd",
+		"polecat-work-monorepo-tdd":
+		return true
+	}
+	return false
 }
 
 // CookFormula cooks a formula to ensure its proto exists.

@@ -339,3 +339,80 @@ exit 1
 		t.Fatalf("bd update invoked %s times, want 1", got)
 	}
 }
+
+// TestEnsureFormulaRequiredVars_PolecatWorkFamily verifies that the required-var
+// backfill applies to the whole polecat-work formula family (base + monorepo +
+// tdd variants), not just mol-polecat-work. Regression guard for dkst-s15v /
+// hq-uy1s1: monorepo/tdd dispatches failed at bd mol bond because the dispatcher
+// dropped empty-valued command vars and the whitelist excluded these formulas.
+func TestEnsureFormulaRequiredVars_PolecatWorkFamily(t *testing.T) {
+	family := []string{
+		"mol-polecat-work",
+		"polecat-work",
+		"mol-polecat-work-monorepo",
+		"polecat-work-monorepo",
+		"mol-polecat-work-monorepo-tdd",
+		"polecat-work-monorepo-tdd",
+	}
+	for _, name := range family {
+		t.Run(name, func(t *testing.T) {
+			// Only feature+issue supplied; the six command vars must be backfilled.
+			in := []string{"feature=do the thing", "issue=abc-123"}
+			out := ensureFormulaRequiredVars(name, in)
+			seen := map[string]string{}
+			for _, v := range out {
+				if eq := strings.Index(v, "="); eq > 0 {
+					seen[v[:eq]] = v[eq+1:]
+				}
+			}
+			for _, key := range []string{"base_branch", "setup_command", "typecheck_command", "lint_command", "test_command", "build_command"} {
+				if _, ok := seen[key]; !ok {
+					t.Fatalf("%s: required var %q not backfilled (got %v)", name, key, out)
+				}
+			}
+			if seen["base_branch"] != "main" {
+				t.Fatalf("%s: base_branch default = %q, want main", name, seen["base_branch"])
+			}
+		})
+	}
+
+	// Existing vars are preserved, not duplicated.
+	out := ensureFormulaRequiredVars("mol-polecat-work-monorepo-tdd",
+		[]string{"issue=abc", "typecheck_command=npx tsc --noEmit"})
+	tcCount := 0
+	for _, v := range out {
+		if strings.HasPrefix(v, "typecheck_command=") {
+			tcCount++
+		}
+	}
+	if tcCount != 1 {
+		t.Fatalf("typecheck_command emitted %d times, want exactly 1 (no dup): %v", tcCount, out)
+	}
+
+	// Non-polecat-work formulas are left untouched.
+	in := []string{"feature=x", "issue=y"}
+	out = ensureFormulaRequiredVars("mol-dog-backup", in)
+	if len(out) != len(in) {
+		t.Fatalf("unrelated formula mutated: got %v, want %v", out, in)
+	}
+}
+
+// TestIsPolecatWorkFormula pins the family membership table.
+func TestIsPolecatWorkFormula(t *testing.T) {
+	yes := []string{
+		"mol-polecat-work", "polecat-work",
+		"mol-polecat-work-monorepo", "polecat-work-monorepo",
+		"mol-polecat-work-monorepo-tdd", "polecat-work-monorepo-tdd",
+	}
+	for _, n := range yes {
+		if !isPolecatWorkFormula(n) {
+			t.Errorf("isPolecatWorkFormula(%q) = false, want true", n)
+		}
+	}
+	no := []string{"mol-dog-backup", "tdd-cycle", "mol-polecat-lease", "", "mol-polecat-work-monorepo-tdd-x"}
+	for _, n := range no {
+		if isPolecatWorkFormula(n) {
+			t.Errorf("isPolecatWorkFormula(%q) = true, want false", n)
+		}
+	}
+}
