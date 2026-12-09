@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -1085,8 +1086,24 @@ func InstantiateFormulaOnBead(ctx context.Context, formulaName, beadID, title, h
 	}
 
 	formulaVars := formulaVarsForBead(formulaName, beadID, title, extraVars)
+	// Pre-spawn check on the live path: the bead must already exist in the
+	// database its own prefix routes to. Without this, a bead that only
+	// resolves from the town store (or is missing from the rig store) still
+	// spawns a polecat, then dies at bond time — bd 1.3.4 `mol bond` performs
+	// no prefix routing and only sees the pinned store — and gets rolled back
+	// with the generic "Formula instantiation failed" warning (dkst-y62y).
+	if err := verifyBeadResolvesInPrefixDatabase(townRoot, beadID); err != nil {
+		fmt.Fprintf(os.Stderr, "  formula instantiate aborted: bead=%s: %v\n", beadID, err)
+		return nil, fmt.Errorf("verifying bead before formula instantiation: %w", err)
+	}
 	wispRootID, err := bondFormulaDirect(resolvedFormula, formulaName, beadID, formulaWorkDir, townRoot, formulaVars)
 	if err != nil {
+		// Surface the real cause on stderr: scheduler dispatch discards sling
+		// stdout, and bd's JSON error goes to the subprocess stderr which the
+		// bond Output() path discards. Without this, daemon.log only ever shows
+		// the generic "Formula instantiation failed" rollback warning (dkst-y62y).
+		fmt.Fprintf(os.Stderr, "  formula-instantiate-failed: bead=%s formula=%s beads_dir=%s cwd=%s: %v\n",
+			beadID, formulaName, beads.ResolveBeadsDirForID(filepath.Join(townRoot, ".beads"), beadID), formulaWorkDir, err)
 		return nil, fmt.Errorf("bonding formula %s to bead %s: %w", formulaName, beadID, err)
 	}
 	telemetry.RecordMolWisp(ctx, formulaName, wispRootID, beadID, nil)
@@ -1107,17 +1124,62 @@ func formulaVarsForBead(formulaName, beadID, title string, extraVars []string) [
 	return ensureFormulaRequiredVars(formulaName, formulaVars)
 }
 
-// bondFormulaDirect attaches a formula to a bead through bd's canonical bond path.
+// verifyBeadResolvesInPrefixDatabase checks, with a read-only pinned show, that
+// the bead exists in the database its prefix routes to — the same store
+// bondFormulaDirect will pin. Town-level prefixes and unresolvable routes are
+// skipped so exotic setups keep the old best-effort behavior.
+func verifyBeadResolvesInPrefixDatabase(townRoot, beadID string) error {
+	if townRoot == "" || beadID == "" {
+		return nil
+	}
+	prefix := beads.ExtractPrefix(beadID)
+	rigDir := beads.GetRigPathForPrefix(townRoot, prefix)
+	if rigDir == "" || rigDir == townRoot {
+		return nil // town-level or unknown route: nothing safe to pin against
+	}
+	out, err := BdCmd("show", beadID, "--json").
+		AllowStale().
+		Dir(rigDir).
+		WithBeadsDir(beads.ResolveBeadsDir(rigDir)).
+		WithGTRoot(townRoot).
+		Stderr(io.Discard).
+		Output()
+	if err != nil || len(strings.TrimSpace(string(out))) == 0 {
+		return fmt.Errorf("bead %s is not present in the beads database for prefix %q (%s); refusing to instantiate before spawning a polecat", beadID, prefix, rigDir)
+	}
+	return nil
+}
+
+// resolveFormulaBeadsDirForError returns the store bondFormulaDirect pins for
+// error messages, matching formulaBeadBdCmd's resolution.
+func resolveFormulaBeadsDirForError(townRoot, beadID string) string {
+	return beads.ResolveBeadsDirForID(filepath.Join(townRoot, ".beads"), beadID)
+}
+
+// bondFormulaDirect attaches a formula to a bead through bd's canonical bond
+// path. bd 1.3.4 `mol bond` performs no prefix routing — it only sees the
+// pinned store — so a wrong pinned resolution surfaces as a hard
+// "not found as issue or formula" failure (dkst-y62y). Capture bd's stderr
+// into the error so the real cause reaches daemon.log instead of a bare
+// rollback warning, and retry once against the bead's prefix-routed store
+// when the bead resolves from a different database than the pinned one.
 func bondFormulaDirect(bondTarget, formulaName, beadID, formulaWorkDir, townRoot string, vars []string) (string, error) {
 	bondArgs := []string{"mol", "bond", bondTarget, beadID, "--json", "--ephemeral"}
 	for _, variable := range vars {
 		bondArgs = append(bondArgs, "--var", variable)
 	}
+	var stderr bytes.Buffer
 	bondOut, err := formulaBeadBdCmd(beadID, formulaWorkDir, townRoot, bondArgs...).
 		WithAutoCommit().
+		Stderr(&stderr).
 		Output()
 	if err != nil {
-		return "", fmt.Errorf("%w (args: %s)", err, strings.Join(bondArgs, " "))
+		cause := strings.TrimSpace(stderr.String())
+		if cause == "" {
+			cause = trimJSONForError(bondOut)
+		}
+		return "", fmt.Errorf("%w (bd stderr: %s) (args: %s) (pinned beads_dir: %s)",
+			err, cause, strings.Join(bondArgs, " "), resolveFormulaBeadsDirForError(townRoot, beadID))
 	}
 
 	rootID := parseBondSpawnRootID(bondOut, formulaName, beadID, "")
@@ -1178,11 +1240,28 @@ func parseBondSpawnRootIDWithStatus(bondOut []byte, formulaName, beadID, fallbac
 	return fallbackID, true
 }
 
+// polecatFormulaNames is the set of polecat work formulas whose required vars
+// must be backfilled before a direct `bd mol bond`. All of these formulas
+// declare the same [vars.*] contract (issue required; base_branch,
+// setup_command, typecheck_command, lint_command, test_command, build_command
+// default ""), and bd enforces required vars strictly even when defaults
+// exist. loadRigCommandVars only emits NON-EMPTY rig settings, so an empty
+// typecheck_command (or any other empty command) is silently dropped from the
+// arg list and the bond fails with "missing required variables" (dkst-s15v:
+// 118+ darkstate dispatch failures with mol-polecat-work-monorepo-tdd).
+var polecatFormulaNames = map[string]bool{
+	"mol-polecat-work":              true,
+	"polecat-work":                  true,
+	"mol-polecat-work-monorepo":     true,
+	"mol-polecat-work-monorepo-tdd": true,
+	"tdd-cycle":                     true,
+}
+
 // ensureFormulaRequiredVars appends missing required vars for formulas that enforce
 // strict var presence on direct bond paths.
 func ensureFormulaRequiredVars(formulaName string, vars []string) []string {
-	// Currently only mol-polecat-work has strict required vars on bond.
-	if formulaName != "mol-polecat-work" && formulaName != "polecat-work" {
+	// Only polecat work formulas share the strict required-var bond contract.
+	if !polecatFormulaNames[formulaName] {
 		return vars
 	}
 

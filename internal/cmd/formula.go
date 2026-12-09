@@ -282,6 +282,20 @@ func runFormulaRun(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("parsing formula: %w", err)
 	}
 
+	// Resolve extends/compose composition BEFORE executing. Without this,
+	// composition formulas (extends + [compose.expand], e.g.
+	// mol-polecat-work-monorepo-tdd) parse to zero steps and die with
+	// "workflow formula has no steps" (hq-8iet0). Search paths mirror
+	// findFormulaFile so parent/expansion formulas resolve from the same
+	// on-disk locations; Resolve falls back to the embedded FS first.
+	if len(f.Extends) > 0 || f.Compose != nil {
+		searchPaths := formulaSearchPaths()
+		f, err = formula.Resolve(f, searchPaths)
+		if err != nil {
+			return fmt.Errorf("resolving formula %s: %w", formulaName, err)
+		}
+	}
+
 	// Handle dry-run mode
 	if formulaRunDryRun {
 		return dryRunFormula(f, formulaName, targetRig)
@@ -1038,6 +1052,27 @@ func substituteFormulaVars(text string, vars map[string]interface{}) string {
 // findFormulaFile searches for a formula file by name
 func findFormulaFile(name string) (string, error) {
 	// Search paths in order
+	searchPaths := formulaSearchPaths()
+
+	// Try each path with common extensions
+	extensions := []string{".formula.toml", ".formula.json"}
+	for _, basePath := range searchPaths {
+		for _, ext := range extensions {
+			path := filepath.Join(basePath, name+ext)
+			if _, err := os.Stat(path); err == nil {
+				return path, nil
+			}
+		}
+	}
+
+	return "", fmt.Errorf("formula '%s' not found in search paths", name)
+}
+
+// formulaSearchPaths returns the on-disk formula search paths in priority
+// order: project .beads/formulas/, town .beads/formulas/, user
+// ~/.beads/formulas/. Shared by findFormulaFile and runFormulaRun's Resolve
+// call so composition parents expand against the same locations.
+func formulaSearchPaths() []string {
 	searchPaths := []string{}
 
 	// 1. Project .beads/formulas/
@@ -1055,18 +1090,7 @@ func findFormulaFile(name string) (string, error) {
 		searchPaths = append(searchPaths, filepath.Join(home, ".beads", "formulas"))
 	}
 
-	// Try each path with common extensions
-	extensions := []string{".formula.toml", ".formula.json"}
-	for _, basePath := range searchPaths {
-		for _, ext := range extensions {
-			path := filepath.Join(basePath, name+ext)
-			if _, err := os.Stat(path); err == nil {
-				return path, nil
-			}
-		}
-	}
-
-	return "", fmt.Errorf("formula '%s' not found in search paths", name)
+	return searchPaths
 }
 
 // parseFormulaFile parses a formula file using the formula package's TOML parser.

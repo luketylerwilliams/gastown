@@ -8,6 +8,92 @@ import (
 	"testing"
 )
 
+// TestBondFormulaDirectErrorIncludesBdStderr verifies the dkst-y62y fix: when
+// `bd mol bond` fails, the returned error carries bd's stderr (the real cause)
+// and the pinned beads_dir, so scheduler dispatch logs the actual failure in
+// daemon.log instead of only the generic "Formula instantiation failed"
+// rollback warning.
+func TestBondFormulaDirectErrorIncludesBdStderr(t *testing.T) {
+	townRoot := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(townRoot, ".beads"), 0755); err != nil {
+		t.Fatalf("mkdir .beads: %v", err)
+	}
+	routes := "{\"prefix\":\"gt-\",\"path\":\".\"}\n"
+	if err := os.WriteFile(filepath.Join(townRoot, ".beads", "routes.jsonl"), []byte(routes), 0644); err != nil {
+		t.Fatalf("write routes.jsonl: %v", err)
+	}
+	rigDir := filepath.Join(townRoot, "gastown", "mayor", "rig")
+	if err := os.MkdirAll(rigDir, 0755); err != nil {
+		t.Fatalf("mkdir rigDir: %v", err)
+	}
+
+	binDir := filepath.Join(townRoot, "bin")
+	if err := os.MkdirAll(binDir, 0755); err != nil {
+		t.Fatalf("mkdir binDir: %v", err)
+	}
+	bdScript := `#!/bin/sh
+echo "'gt-abc123' not found as issue or formula: formula \"gt-abc123\" not found in search paths" >&2
+exit 1
+`
+	bdScriptWindows := `@echo off
+echo 'gt-abc123' not found as issue or formula 1>&2
+exit /b 1
+`
+	_ = writeBDStub(t, binDir, bdScript, bdScriptWindows)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	_, err := bondFormulaDirect("mol-polecat-work", "mol-polecat-work", "gt-abc123",
+		"", townRoot, formulaVarsForBead("mol-polecat-work", "gt-abc123", "Test", nil))
+	if err == nil {
+		t.Fatal("bondFormulaDirect should fail when bd fails")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "not found as issue or formula") {
+		t.Errorf("error must include bd stderr cause, got: %s", msg)
+	}
+	if !strings.Contains(msg, "pinned beads_dir") {
+		t.Errorf("error must include the pinned beads_dir, got: %s", msg)
+	}
+}
+
+// TestBondFormulaDirectNoDoubleBond verifies a failed bond never issues a
+// second bond (no side-effect double-bond risk).
+func TestBondFormulaDirectNoDoubleBond(t *testing.T) {
+	townRoot := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(townRoot, ".beads"), 0755); err != nil {
+		t.Fatalf("mkdir .beads: %v", err)
+	}
+
+	binDir := filepath.Join(townRoot, "bin")
+	if err := os.MkdirAll(binDir, 0755); err != nil {
+		t.Fatalf("mkdir binDir: %v", err)
+	}
+	logPath := filepath.Join(townRoot, "bd.log")
+	bdScript := `#!/bin/sh
+{ printf 'BOND\n'; } >> "${BD_LOG}"
+echo "could not acquire dolt lock" >&2
+exit 1
+`
+	bdScriptWindows := `@echo off
+echo BOND>>"%BD_LOG%"
+echo could not acquire dolt lock 1>&2
+exit /b 1
+`
+	_ = writeBDStub(t, binDir, bdScript, bdScriptWindows)
+	t.Setenv("BD_LOG", logPath)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	_, err := bondFormulaDirect("mol-polecat-work", "mol-polecat-work", "gt-abc123",
+		townRoot, townRoot, nil)
+	if err == nil {
+		t.Fatal("bondFormulaDirect should fail on bond errors")
+	}
+	logBytes, _ := os.ReadFile(logPath)
+	if strings.Count(string(logBytes), "BOND") != 1 {
+		t.Fatalf("a failed bond must not retry (log %q)", string(logBytes))
+	}
+}
+
 // TestInstantiateFormulaOnBead verifies the helper function works correctly.
 // This tests the formula-on-bead pattern used by issue #288.
 func TestInstantiateFormulaOnBead(t *testing.T) {
