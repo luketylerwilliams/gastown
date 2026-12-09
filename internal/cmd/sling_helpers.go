@@ -1154,11 +1154,28 @@ func parseBondSpawnRootIDWithStatus(bondOut []byte, formulaName, beadID, fallbac
 	return fallbackID, true
 }
 
+// polecatFormulaNames is the set of polecat work formulas whose required vars
+// must be backfilled before a direct `bd mol bond`. All of these formulas
+// declare the same [vars.*] contract (issue required; base_branch,
+// setup_command, typecheck_command, lint_command, test_command, build_command
+// default ""), and bd enforces required vars strictly even when defaults
+// exist. loadRigCommandVars only emits NON-EMPTY rig settings, so an empty
+// typecheck_command (or any other empty command) is silently dropped from the
+// arg list and the bond fails with "missing required variables" (dkst-s15v:
+// 118+ darkstate dispatch failures with mol-polecat-work-monorepo-tdd).
+var polecatFormulaNames = map[string]bool{
+	"mol-polecat-work":              true,
+	"polecat-work":                  true,
+	"mol-polecat-work-monorepo":     true,
+	"mol-polecat-work-monorepo-tdd": true,
+	"tdd-cycle":                     true,
+}
+
 // ensureFormulaRequiredVars appends missing required vars for formulas that enforce
 // strict var presence on direct bond paths.
 func ensureFormulaRequiredVars(formulaName string, vars []string) []string {
-	// Currently only mol-polecat-work has strict required vars on bond.
-	if formulaName != "mol-polecat-work" && formulaName != "polecat-work" {
+	// Only polecat work formulas share the strict required-var bond contract.
+	if !polecatFormulaNames[formulaName] {
 		return vars
 	}
 
