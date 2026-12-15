@@ -262,6 +262,98 @@ exit 1
 	}
 }
 
+func TestIsPolecatWorkFormula(t *testing.T) {
+	tests := []struct {
+		name string
+		want bool
+	}{
+		{"mol-polecat-work", true},
+		{"polecat-work", true},
+		{"mol-polecat-work-monorepo", true},
+		{"mol-polecat-work-monorepo-tdd", true},
+		{"polecat-work-monorepo", true},
+		{"mol-polecat-work-future-variant", true},
+		{"mol-polecat-code-review", false},
+		{"mol-polecat-lease", false},
+		{"code-review", false},
+		{"tdd-cycle", false},
+		{"", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := isPolecatWorkFormula(tt.name); got != tt.want {
+				t.Errorf("isPolecatWorkFormula(%q) = %v, want %v", tt.name, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestEnsureFormulaRequiredVars(t *testing.T) {
+	// Verify that monorepo and TDD variants get the same required-var
+	// injection as the base formula (dkst-ef5o regression).
+	requiredKeys := []string{
+		"base_branch", "setup_command", "typecheck_command",
+		"lint_command", "test_command", "build_command",
+	}
+
+	formulas := []string{
+		"mol-polecat-work",
+		"polecat-work",
+		"mol-polecat-work-monorepo",
+		"mol-polecat-work-monorepo-tdd",
+	}
+
+	for _, formula := range formulas {
+		t.Run(formula, func(t *testing.T) {
+			input := []string{"feature=test", "issue=dkst-123"}
+			got := ensureFormulaRequiredVars(formula, input)
+
+			seen := make(map[string]bool)
+			for _, v := range got {
+				if eq := strings.Index(v, "="); eq > 0 {
+					seen[v[:eq]] = true
+				}
+			}
+			for _, key := range requiredKeys {
+				if !seen[key] {
+					t.Errorf("ensureFormulaRequiredVars(%q) missing required var %q", formula, key)
+				}
+			}
+		})
+	}
+
+	t.Run("non-polecat-formula-unchanged", func(t *testing.T) {
+		input := []string{"feature=test", "issue=dkst-123"}
+		got := ensureFormulaRequiredVars("code-review", input)
+		if len(got) != len(input) {
+			t.Errorf("ensureFormulaRequiredVars should not modify non-polecat formulas: got %v, want %v", got, input)
+		}
+	})
+
+	t.Run("preserves-existing-vars", func(t *testing.T) {
+		input := []string{"feature=test", "issue=dkst-123", "base_branch=staging", "setup_command=make"}
+		got := ensureFormulaRequiredVars("mol-polecat-work-monorepo-tdd", input)
+		// Should have all 6 required vars + the 4 original = 10 total
+		// But base_branch and setup_command were already present, so only 4 new ones added
+		if len(got) < 6 {
+			t.Errorf("expected at least 6 vars, got %d: %v", len(got), got)
+		}
+		// Verify the existing values are preserved (not overwritten)
+		seen := make(map[string]string)
+		for _, v := range got {
+			if eq := strings.Index(v, "="); eq > 0 {
+				seen[v[:eq]] = v[eq+1:]
+			}
+		}
+		if seen["base_branch"] != "staging" {
+			t.Errorf("existing base_branch=staging was overwritten: %q", seen["base_branch"])
+		}
+		if seen["setup_command"] != "make" {
+			t.Errorf("existing setup_command=make was overwritten: %q", seen["setup_command"])
+		}
+	})
+}
+
 func TestIsSlingConfigError(t *testing.T) {
 	tests := []struct {
 		name string

@@ -1178,11 +1178,25 @@ func parseBondSpawnRootIDWithStatus(bondOut []byte, formulaName, beadID, fallbac
 	return fallbackID, true
 }
 
+// isPolecatWorkFormula returns true for any polecat-work formula variant,
+// including monorepo, TDD, and other suffixed variants. This ensures the
+// standard rig command vars (base_branch, setup_command, etc.) are injected
+// as defaults regardless of which polecat-work formula is in use (dkst-ef5o).
+func isPolecatWorkFormula(name string) bool {
+	return name == "mol-polecat-work" ||
+		name == "polecat-work" ||
+		strings.HasPrefix(name, "mol-polecat-work-") ||
+		strings.HasPrefix(name, "polecat-work-")
+}
+
 // ensureFormulaRequiredVars appends missing required vars for formulas that enforce
 // strict var presence on direct bond paths.
 func ensureFormulaRequiredVars(formulaName string, vars []string) []string {
-	// Currently only mol-polecat-work has strict required vars on bond.
-	if formulaName != "mol-polecat-work" && formulaName != "polecat-work" {
+	// Polecat-work formulas (including monorepo, TDD, and other variants) require
+	// the standard rig command vars. Previously this only covered the base names
+	// "mol-polecat-work" and "polecat-work", causing dispatch failures for
+	// mol-polecat-work-monorepo and mol-polecat-work-monorepo-tdd (dkst-ef5o).
+	if !isPolecatWorkFormula(formulaName) {
 		return vars
 	}
 
