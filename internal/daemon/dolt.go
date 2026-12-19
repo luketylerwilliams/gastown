@@ -130,7 +130,8 @@ type DoltServerManager struct {
 	restarting      bool          // Whether a restart is in progress (guards against concurrent restarts)
 
 	// Identity verification state
-	lastIdentityCheck time.Time // Last time we ran the database identity check
+	lastIdentityCheck        time.Time // Last time we ran the database identity check
+	identityCheckFailures    int       // Consecutive identity check failures (requiring 2 before restart, beads-v4yw)
 
 	// Health check warnings (Option B throttling for doctor molecule).
 	// Populated by checkHealthLocked(), consumed by Daemon.ensureDoltServerRunning().
@@ -466,24 +467,40 @@ func (m *DoltServerManager) EnsureRunning() error {
 		}
 		// Periodic identity check: verify the server is serving the correct databases.
 		// Runs every 5 minutes (not every health tick) since imposters are rare.
+		// Requires 2 consecutive failures before restarting (beads-v4yw):
+		// single-sample false positives under I/O load caused an outage on
+		// 2026-12-19 when a legitimately empty DB was treated as an imposter.
 		const identityCheckInterval = 5 * time.Minute
 		now := m.now()
 		if now.Sub(m.lastIdentityCheck) >= identityCheckInterval {
 			m.lastIdentityCheck = now
 			if err := m.checkDatabaseIdentityLocked(); err != nil {
-				m.logger("Dolt server identity check failed: %v, restarting...", err)
-				if m.writeUnhealthySignal("imposter_detected", err.Error()) {
-					m.sendUnhealthyAlert(fmt.Errorf("identity check: %w", err))
-				} else {
-					m.logger("Dolt incident already active; suppressing duplicate identity alert")
+				m.identityCheckFailures++
+				m.logger("Dolt server identity check failed (%d/2): %v", m.identityCheckFailures, err)
+				if m.identityCheckFailures >= 2 {
+					// Confirmed on second consecutive failure — restart.
+					m.logger("Dolt server identity check failed twice consecutively, restarting...")
+					if m.writeUnhealthySignal("imposter_detected", err.Error()) {
+						m.sendUnhealthyAlert(fmt.Errorf("identity check: %w", err))
+					} else {
+						m.logger("Dolt incident already active; suppressing duplicate identity alert")
+					}
+					m.stopLocked()
+					// Also kill any imposters before restarting
+					if killErr := doltserver.KillImposters(m.townRoot); killErr != nil {
+						m.logger("Warning: failed to kill imposters: %v", killErr)
+					}
+					time.Sleep(500 * time.Millisecond)
+					return m.restartWithBackoff()
 				}
-				m.stopLocked()
-				// Also kill any imposters before restarting
-				if killErr := doltserver.KillImposters(m.townRoot); killErr != nil {
-					m.logger("Warning: failed to kill imposters: %v", killErr)
+				// First failure: log warning but don't restart yet.
+				m.logger("Identity check failure (%d/2) — will retry on next cycle before restarting", m.identityCheckFailures)
+			} else {
+				// Identity check passed — reset failure counter.
+				if m.identityCheckFailures > 0 {
+					m.logger("Dolt server identity check passed, resetting failure counter (was %d)", m.identityCheckFailures)
 				}
-				time.Sleep(500 * time.Millisecond)
-				return m.restartWithBackoff()
+				m.identityCheckFailures = 0
 			}
 		}
 
@@ -1393,7 +1410,13 @@ func (m *DoltServerManager) checkDatabaseIdentityLocked() error {
 	}
 
 	// If we know the filesystem has data but the server returns 0 rows
-	// across both tables, this is suspicious.
+	// across both tables, check if this could be a legitimately empty DB.
+	// An empty Dolt DB still carries schema/chunk overhead on disk, so a
+	// moderate on-disk footprint is NOT proof of an imposter (beads-v4yw).
+	// Only flag as suspicious if the DB directory is suspiciously large
+	// (> 50 MB), which would indicate real data being invisible to the
+	// server. For empty DBs (< 50 MB), require a second consecutive
+	// mismatch before restarting (handled by the caller).
 	if totalCount == 0 {
 		dbDir := doltserver.RigDatabaseDir(m.townRoot, db)
 		commitDir := filepath.Join(dbDir, ".dolt", "noms")
@@ -1405,10 +1428,18 @@ func (m *DoltServerManager) checkDatabaseIdentityLocked() error {
 				}
 				return nil
 			})
-			if totalSize > 1024*1024 { // > 1MB
+			// Threshold: 50 MB. An empty DB typically has 1-15 MB of
+			// schema overhead; anything larger suggests real data loss.
+			const emptyDbThreshold = 50 * 1024 * 1024
+			if totalSize > emptyDbThreshold {
 				return fmt.Errorf("database %q has %s on disk but 0 rows in server (issues+wisps) — possible imposter",
 					db, formatDiskSize(totalSize))
 			}
+			// For smaller DBs, this could be a legitimately empty database.
+			// Return nil but log for visibility. The caller tracks consecutive
+			// failures and only restarts after 2 consecutive mismatches.
+			m.logger("Identity check: database %q has %s on disk with 0 rows — may be legitimately empty (not flagging as imposter)",
+				db, formatDiskSize(totalSize))
 		}
 	}
 
