@@ -769,8 +769,11 @@ func purgeOldMail(db *sql.DB, dbName string, mailDeleteAge time.Duration, dryRun
 }
 
 // AutoClose closes issues that have been open with no updates past staleAge.
-// Excludes P0/P1 priority, epics, hooked/pinned issues, standing-order labels,
-// and issues with active dependencies.
+// Excludes P0/P1 priority, epics, convoys, hooked/pinned issues, agent beads
+// (gt:agent label / issue_type='agent'), standing-order labels, and issues with
+// active dependencies. Agent beads are long-lived infrastructure identities whose
+// liveness is tracked by tmux session + heartbeat label, not `updated_at`;
+// stale-closing them breaks `gt agents resolve` (beads-lfpj8).
 func AutoClose(db *sql.DB, dbName string, staleAge time.Duration, dryRun bool) (*AutoCloseResult, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), DefaultQueryTimeout)
 	defer cancel()
@@ -784,14 +787,24 @@ func AutoClose(db *sql.DB, dbName string, staleAge time.Duration, dryRun bool) (
 	// below do NOT protect a convoy with open tracked issues. Stale-closing a
 	// convoy while its tracked beads are open orphans them from dispatch
 	// tracking and causes duplicate dispatches (hq-qouv/hq-shb1 incident).
+	//
+	// Agent beads (gt:agent label, or legacy issue_type='agent') are excluded
+	// (beads-lfpj8): witness/refinery/mayor/deacon/dog/polecat agent beads are
+	// long-lived infrastructure identities, NOT work items. Their staleness is
+	// governed by liveness (tmux session + heartbeat label), never by
+	// `updated_at`. Stale-closing them breaks `gt agents resolve` for the rig,
+	// which refuses closed beads, blocking molecule await-event tracking. The
+	// wisp reaper (Reap/Scan) already excludes agent beads via issue_type;
+	// AutoClose operates on the issues table where agent beads carry the
+	// gt:agent label and issue_type='task', so it needs the label exclusion.
 	whereClause := fmt.Sprintf(`
 		i.status IN ('open', 'in_progress')
 		AND i.updated_at < ?
 		AND i.priority > 1
-		AND i.issue_type NOT IN ('epic', 'convoy')
+		AND i.issue_type NOT IN ('epic', 'convoy', 'agent')
 		AND i.id NOT IN (
 			SELECT DISTINCT l.issue_id FROM `+"`%s`"+`.labels l
-			WHERE l.label IN ('gt:standing-orders', 'gt:keep', 'gt:role', 'gt:rig')
+			WHERE l.label IN ('gt:standing-orders', 'gt:keep', 'gt:role', 'gt:rig', 'gt:agent')
 		)
 		AND i.id NOT IN (
 			SELECT DISTINCT d.issue_id FROM `+"`%s`"+`.dependencies d
