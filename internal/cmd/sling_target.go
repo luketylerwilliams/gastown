@@ -127,6 +127,7 @@ type ResolveTargetOptions struct {
 	TownRoot             string
 	WorkDesc             string // Description for dog dispatch (defaults to HookBead if empty)
 	BaseBranch           string // Override base branch for polecat worktree
+	Repo                 string // Route fresh worktree to a specific repo in a multi-repo rig (origin/<repo>)
 	ResumeBranch         string // Existing branch to resume (e.g. PR head); mutually exclusive with BaseBranch
 	SkipPolecatAdmission bool   // Caller already holds a capacity reservation
 }
@@ -239,6 +240,7 @@ func resolveTarget(target string, opts ResolveTargetOptions) (*ResolvedTarget, e
 			HookBead:      opts.HookBead,
 			Agent:         opts.Agent,
 			BaseBranch:    opts.BaseBranch,
+			Repo:          opts.Repo,
 			ResumeBranch:  opts.ResumeBranch,
 			SkipAdmission: opts.SkipPolecatAdmission,
 		}

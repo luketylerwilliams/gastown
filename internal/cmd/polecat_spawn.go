@@ -58,6 +58,7 @@ type SlingSpawnOptions struct {
 	HookBead      string // Bead ID to set as hook_bead at spawn time (atomic assignment)
 	Agent         string // Agent override for this spawn (e.g., "gemini", "codex", "claude-haiku")
 	BaseBranch    string // Override base branch for polecat worktree (e.g., "develop", "release/v2")
+	Repo          string // Route fresh worktree to a specific repo in a multi-repo rig (origin/<repo>)
 	ResumeBranch  string // Resume an existing branch (e.g. PR head) instead of creating polecat/<name>/<bead>+<ts>
 	SkipAdmission bool   // Caller already holds a polecat admission reservation
 }
@@ -223,6 +224,7 @@ func SpawnPolecatForSling(rigName string, opts SlingSpawnOptions) (*SpawnedPolec
 		addOpts := polecat.AddOptions{
 			HookBead:     opts.HookBead,
 			BaseBranch:   baseBranch,
+			Repo:         opts.Repo,
 			ResumeBranch: opts.ResumeBranch,
 		}
 		reuseOK := false
@@ -325,6 +327,7 @@ func SpawnPolecatForSling(rigName string, opts SlingSpawnOptions) (*SpawnedPolec
 	addOpts := polecat.AddOptions{
 		HookBead:     opts.HookBead,
 		BaseBranch:   baseBranch,
+		Repo:         opts.Repo,
 		ResumeBranch: opts.ResumeBranch,
 	}
 

@@ -533,12 +533,77 @@ func (m *Manager) exists(name string) bool {
 type AddOptions struct {
 	HookBead   string // Bead ID to set as hook_bead at spawn time (atomic assignment)
 	BaseBranch string // Override base branch for worktree (e.g., "origin/integration/gt-epic")
+	// Repo selects which repo a fresh worktree is cut from inside a multi-repo rig
+	// whose .repo.git conflates several trees (e.g. frontend + backend). Resolved to
+	// the git ref origin/<Repo>, falling back to <Repo> if that ref is absent. Empty =
+	// use the rig default_branch (legacy behavior). This is the primary defense against
+	// misrouting: a card for one tree must not silently land in another tree just because
+	// the bare repo's default ref points elsewhere. See dkst-sd0x / hq-pg8tm.
+	Repo string
 	// ResumeBranch reuses an existing branch (typically a PR head) for the polecat
 	// worktree instead of creating a fresh polecat/<name>/<bead>+<ts> branch (gh#3602).
 	// When set, the polecat's branch IS this branch — pushes go back to the same ref,
 	// updating the existing PR. Mutually exclusive with BaseBranch (resume implies its
 	// own start point). When empty, normal fresh-branch behavior is used.
 	ResumeBranch string
+}
+
+// resolveStartPoint computes the git ref a fresh worktree should be cut from.
+//
+// Precedence (first non-empty wins):
+//  1. opts.BaseBranch — explicit full override (caller already owns the ref form).
+//  2. opts.Repo — route to a specific repo in a multi-repo/conflated rig. Resolved to
+//     origin/<Repo>, falling back to <Repo> if that ref does not exist.
+//  3. Rig default_branch (config.json), prefixed with origin/.
+//  4. "main" (prefixed with origin/) when no config is present.
+//
+// Returns the startPoint ref plus whether an explicit repo/base was requested, so
+// callers can surface a precise error when the chosen ref does not exist.
+func (m *Manager) resolveStartPoint(opts AddOptions) (startPoint string, explicit bool) {
+	if opts.BaseBranch != "" {
+		return opts.BaseBranch, true
+	}
+	if opts.Repo != "" {
+		candidate := "origin/" + opts.Repo
+		if repoGit, gerr := m.repoBase(); gerr == nil {
+			if exists, rerr := repoGit.RefExists(candidate); rerr == nil && !exists {
+				// origin/<repo> absent — try the bare ref name directly.
+				if altExists, aerr := repoGit.RefExists(opts.Repo); aerr == nil && altExists {
+					candidate = opts.Repo
+				}
+			}
+		}
+		return candidate, true
+	}
+	defaultBranch := "main"
+	if rigCfg, cerr := rig.LoadRigConfig(m.rig.Path); cerr == nil && rigCfg.DefaultBranch != "" {
+		defaultBranch = rigCfg.DefaultBranch
+	}
+	return fmt.Sprintf("origin/%s", defaultBranch), false
+}
+
+// startPointNotFoundErr builds a precise diagnostic for when the chosen start ref
+// does not exist in the bare repo. When an explicit --repo was requested it names
+// that repo and how to fix it (the misrouting case); otherwise it falls back to the
+// legacy default_branch guidance.
+func (m *Manager) startPointNotFoundErr(startPoint string, opts AddOptions) error {
+	bare := filepath.Join(m.rig.Path, ".repo.git")
+	if opts.Repo != "" {
+		return fmt.Errorf("requested repo %q not found as ref %s in bare repo %s\n\n"+
+			"Possible causes:\n"+
+			"  - The rig's .repo.git has no origin/%s ref (fetch it first)\n"+
+			"  - Wrong --repo value for this rig (check the remote names)\n\n"+
+			"Fix: git -C %s fetch <remote> && retry, or pass a valid --repo / --base-branch.\n"+
+			"Run 'gt doctor' to diagnose.",
+			opts.Repo, startPoint, bare, opts.Repo, bare)
+	}
+	return fmt.Errorf("configured default_branch not found as %s in bare repo\n\n"+
+		"Possible causes:\n"+
+		"  - Branch doesn't exist on the remote (create it there first)\n"+
+		"  - default_branch is misconfigured (check %s/config.json)\n"+
+		"  - Bare repo fetch failed (try: git -C %s fetch origin)\n\n"+
+		"Run 'gt doctor' to diagnose.",
+		startPoint, m.rig.Path, bare)
 }
 
 // Add creates a new polecat as a git worktree from the repo base.
@@ -777,29 +842,14 @@ func (m *Manager) addWithOptionsLocked(name string, opts AddOptions, polecatDir 
 		}
 		worktreeCreated = true
 	} else {
-		var startPoint string
-		if opts.BaseBranch != "" {
-			startPoint = opts.BaseBranch
-		} else {
-			defaultBranch := "main"
-			if rigCfg, err := rig.LoadRigConfig(m.rig.Path); err == nil && rigCfg.DefaultBranch != "" {
-				defaultBranch = rigCfg.DefaultBranch
-			}
-			startPoint = fmt.Sprintf("origin/%s", defaultBranch)
-		}
+		startPoint, _ := m.resolveStartPoint(opts)
 
 		if exists, err := repoGit.RefExists(startPoint); err != nil {
 			cleanupOnError()
 			return nil, fmt.Errorf("checking ref %s: %w", startPoint, err)
 		} else if !exists {
 			cleanupOnError()
-			return nil, fmt.Errorf("configured default_branch not found as %s in bare repo\n\n"+
-				"Possible causes:\n"+
-				"  - Branch doesn't exist on the remote (create it there first)\n"+
-				"  - default_branch is misconfigured (check %s/config.json)\n"+
-				"  - Bare repo fetch failed (try: git -C %s fetch origin)\n\n"+
-				"Run 'gt doctor' to diagnose.",
-				startPoint, m.rig.Path, filepath.Join(m.rig.Path, ".repo.git"))
+			return nil, m.startPointNotFoundErr(startPoint, opts)
 		}
 
 		if err := repoGit.WorktreeAddFromRef(clonePath, branchName, startPoint); err != nil {
@@ -977,16 +1027,7 @@ func (m *Manager) AddWithOptions(name string, opts AddOptions) (_ *Polecat, retE
 		worktreeCreated = true
 	} else {
 		// Determine the start point for the new worktree
-		var startPoint string
-		if opts.BaseBranch != "" {
-			startPoint = opts.BaseBranch
-		} else {
-			defaultBranch := "main"
-			if rigCfg, err := rig.LoadRigConfig(m.rig.Path); err == nil && rigCfg.DefaultBranch != "" {
-				defaultBranch = rigCfg.DefaultBranch
-			}
-			startPoint = fmt.Sprintf("origin/%s", defaultBranch)
-		}
+		startPoint, _ := m.resolveStartPoint(opts)
 
 		// Validate that startPoint ref exists before attempting worktree creation
 		if exists, err := repoGit.RefExists(startPoint); err != nil {
@@ -994,13 +1035,7 @@ func (m *Manager) AddWithOptions(name string, opts AddOptions) (_ *Polecat, retE
 			return nil, fmt.Errorf("checking ref %s: %w", startPoint, err)
 		} else if !exists {
 			cleanupOnError()
-			return nil, fmt.Errorf("configured default_branch not found as %s in bare repo\n\n"+
-				"Possible causes:\n"+
-				"  - Branch doesn't exist on the remote (create it there first)\n"+
-				"  - default_branch is misconfigured (check %s/config.json)\n"+
-				"  - Bare repo fetch failed (try: git -C %s fetch origin)\n\n"+
-				"Run 'gt doctor' to diagnose.",
-				startPoint, m.rig.Path, filepath.Join(m.rig.Path, ".repo.git"))
+			return nil, m.startPointNotFoundErr(startPoint, opts)
 		}
 
 		// Always create fresh branch - unique name guarantees no collision
@@ -1604,28 +1639,13 @@ func (m *Manager) RepairWorktreeWithOptions(name string, force bool, opts AddOpt
 		}
 	} else {
 		// Determine the start point for the new worktree
-		var startPoint string
-		if opts.BaseBranch != "" {
-			startPoint = opts.BaseBranch
-		} else {
-			defaultBranch := "main"
-			if rigCfg, err := rig.LoadRigConfig(m.rig.Path); err == nil && rigCfg.DefaultBranch != "" {
-				defaultBranch = rigCfg.DefaultBranch
-			}
-			startPoint = fmt.Sprintf("origin/%s", defaultBranch)
-		}
+		startPoint, _ := m.resolveStartPoint(opts)
 
 		// Validate that startPoint ref exists before attempting worktree creation
 		if exists, err := repoGit.RefExists(startPoint); err != nil {
 			return nil, fmt.Errorf("checking ref %s: %w", startPoint, err)
 		} else if !exists {
-			return nil, fmt.Errorf("configured default_branch not found as %s in bare repo\n\n"+
-				"Possible causes:\n"+
-				"  - Branch doesn't exist on the remote (create it there first)\n"+
-				"  - default_branch is misconfigured (check %s/config.json)\n"+
-				"  - Bare repo fetch failed (try: git -C %s fetch origin)\n\n"+
-				"Run 'gt doctor' to diagnose.",
-				startPoint, m.rig.Path, filepath.Join(m.rig.Path, ".repo.git"))
+			return nil, m.startPointNotFoundErr(startPoint, opts)
 		}
 
 		// Create fresh worktree to a temporary path first, so we can roll back if it fails.

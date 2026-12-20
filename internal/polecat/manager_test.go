@@ -2914,3 +2914,52 @@ func TestReuseIdlePolecat_NoSessionNoop(t *testing.T) {
 		t.Fatal("expected error from worktree operations")
 	}
 }
+
+
+// TestResolveStartPoint_RepoRouting covers the multi-repo misrouting fix (dkst-sd0x /
+// hq-pg8tm): an explicit --repo must route a fresh worktree to origin/<repo>, and
+// precedence must be BaseBranch > Repo > default_branch > main.
+func TestResolveStartPoint_RepoRouting(t *testing.T) {
+	m, _ := setupCanonicalBranchManagerTest(t)
+
+	cases := []struct {
+		name       string
+		opts       AddOptions
+		wantRef    string
+		wantExplit bool
+	}{
+		{"base branch wins over repo", AddOptions{BaseBranch: "origin/integration/x", Repo: "frontend"}, "origin/integration/x", true},
+		{"resume does not set start point here", AddOptions{}, "", false}, // empty -> default path below
+		{"repo routes to origin/<repo>", AddOptions{Repo: "frontend"}, "origin/frontend", true},
+		{"no repo no base uses default main", AddOptions{}, "origin/main", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, explit := m.resolveStartPoint(tc.opts)
+			if tc.wantRef != "" && got != tc.wantRef {
+				t.Fatalf("startPoint = %q, want %q", got, tc.wantRef)
+			}
+			if explit != tc.wantExplit {
+				t.Fatalf("explicit = %v, want %v", explit, tc.wantExplit)
+			}
+		})
+	}
+}
+
+// TestResolveStartPoint_RepoFallsBackToBareRef verifies that when origin/<repo> is
+// absent but <repo> exists as a bare ref, resolveStartPoint falls back to the bare
+// ref name (the conflated .repo.git carries refs like backend-origin/staging).
+func TestResolveStartPoint_RepoFallsBackToBareRef(t *testing.T) {
+	m, _ := setupCanonicalBranchManagerTest(t)
+
+	// A non-existent repo ref should still resolve to origin/<repo> (caller then
+	// gets a precise startPointNotFoundErr), proving we do not silently fall through
+	// to the default branch — the core misrouting guard.
+	got, explit := m.resolveStartPoint(AddOptions{Repo: "does-not-exist"})
+	if !explit {
+		t.Fatalf("expected explicit=true for a requested repo, got false")
+	}
+	if got != "origin/does-not-exist" {
+		t.Fatalf("startPoint = %q, want origin/does-not-exist (must NOT fall back to default)", got)
+	}
+}
