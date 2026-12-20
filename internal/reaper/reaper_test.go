@@ -355,6 +355,43 @@ func TestScanExcludesAgentBeads(t *testing.T) {
 	}
 }
 
+// TestAutoCloseExcludesAgentBeads is a regression guard for beads-lfpj8: the
+// staleness auto-close must NOT close rig agent beads (witness/refinery/mayor/
+// deacon/dog/polecat) while their tmux sessions are alive. Those beads are
+// long-lived infrastructure identities governed by liveness (tmux session +
+// heartbeat label), not `updated_at`. Closing them breaks `gt agents resolve`,
+// which refuses closed beads and thereby blocks molecule await-event tracking.
+//
+// Agent beads live in the issues table with the gt:agent label and
+// issue_type='task' (the wisp reaper's issue_type='agent' filter does not apply
+// here), so AutoClose must exclude them two ways: the gt:agent label in the
+// protected-label subquery AND issue_type='agent' in the type filter (legacy
+// type-based agent beads).
+func TestAutoCloseExcludesAgentBeads(t *testing.T) {
+	sourcePath := "reaper.go"
+	data, err := os.ReadFile(sourcePath)
+	if err != nil {
+		t.Fatalf("read %s: %v", sourcePath, err)
+	}
+	source := string(data)
+	autoCloseStart := strings.Index(source, "func AutoClose(")
+	batchDeleteStart := strings.Index(source, "// batchDeleteRows")
+	if autoCloseStart == -1 || batchDeleteStart == -1 || batchDeleteStart <= autoCloseStart {
+		t.Fatalf("could not isolate AutoClose() body in %s", sourcePath)
+	}
+	autoCloseBody := source[autoCloseStart:batchDeleteStart]
+
+	// The protected-label exclusion subquery must include gt:agent alongside
+	// the other standing-order/role/rig protection labels.
+	if !strings.Contains(autoCloseBody, "'gt:standing-orders', 'gt:keep', 'gt:role', 'gt:rig', 'gt:agent'") {
+		t.Fatalf("expected AutoClose() to exclude gt:agent-labeled beads, body was:\n%s", autoCloseBody)
+	}
+	// Legacy type-based agent beads must also be filtered by issue_type.
+	if !strings.Contains(autoCloseBody, "i.issue_type NOT IN ('epic', 'convoy', 'agent')") {
+		t.Fatalf("expected AutoClose() issue_type filter to include 'agent', body was:\n%s", autoCloseBody)
+	}
+}
+
 func TestClosedMoleculeStepReapBehavior(t *testing.T) {
 	now := time.Now().UTC()
 	state := &fakeReaperState{
